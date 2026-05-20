@@ -12,10 +12,10 @@
       - "PalletBin_H_02"
     obstacle_suffix: "01"
     target_suffix: "02"
-    target_pallet: "PalletBin_H_02"
+    target_pallet: "PalletBin_B_02"
     prim_structure_file: "/home/nsl/Capston_workspace/occupancy_map/maps/Map01_prim_structure.txt"
     robot_structure_file: "/home/nsl/Capston_workspace/occupancy_map/maps/Map01_robot_structure.txt"
-    pre_dock_distance: 2.0
+    pre_dock_distance: 2.5
     pre_dock_position_handoff_tolerance: 0.1
     amr2_pre_dock_position_handoff_tolerance: 0.20
     axis_tolerance: 0.1
@@ -52,7 +52,15 @@
     angular_brake_final_tolerance: 0.17453292519943295
     angular_brake_final_exponent: 3.0
     angular_brake_final_min_speed: 0.08
-    dock_cross_track_heading_limit: 0.3
+    in_place_breakaway_start_angular_speed: 0.7
+    in_place_breakaway_static_max_angular_speed: 2.0
+    in_place_breakaway_moving_floor: 0.45
+    in_place_breakaway_ramp_sec: 1.0
+    in_place_breakaway_yaw_delta_threshold: 0.01
+    in_place_breakaway_stall_window_sec: 0.5
+    dock_cross_track_heading_limit: 0.5235987756
+    dock_start_alignment_heading_limit: 0.2617993878
+    dock_start_alignment_speed_ratio: 0.7
     dock_on_move_heading_gain: 0.9
     dock_on_move_max_angular_speed: 0.55
     dock_axis_follow_heading_limit: 0.06981317007977318

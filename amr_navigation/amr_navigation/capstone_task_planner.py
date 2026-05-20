@@ -71,7 +71,15 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("angular_brake_final_tolerance", math.radians(10.0))
         self.declare_parameter("angular_brake_final_exponent", 4.2)
         self.declare_parameter("angular_brake_final_min_speed", 0.02)
+        self.declare_parameter("in_place_breakaway_start_angular_speed", 0.7)
+        self.declare_parameter("in_place_breakaway_static_max_angular_speed", 2.0)
+        self.declare_parameter("in_place_breakaway_moving_floor", 0.45)
+        self.declare_parameter("in_place_breakaway_ramp_sec", 1.0)
+        self.declare_parameter("in_place_breakaway_yaw_delta_threshold", 0.01)
+        self.declare_parameter("in_place_breakaway_stall_window_sec", 0.5)
         self.declare_parameter("dock_cross_track_heading_limit", math.radians(8.0))
+        self.declare_parameter("dock_start_alignment_heading_limit", math.radians(15.0))
+        self.declare_parameter("dock_start_alignment_speed_ratio", 0.7)
         self.declare_parameter("dock_on_move_heading_gain", 0.9)
         self.declare_parameter("dock_on_move_max_angular_speed", 0.55)
         self.declare_parameter("dock_axis_follow_heading_limit", math.radians(4.0))
@@ -291,8 +299,32 @@ class CapstoneTaskPlanner(Node):
         self.angular_brake_final_min_speed = float(
             self.get_parameter("angular_brake_final_min_speed").value
         )
+        self.in_place_breakaway_start_angular_speed = float(
+            self.get_parameter("in_place_breakaway_start_angular_speed").value
+        )
+        self.in_place_breakaway_static_max_angular_speed = float(
+            self.get_parameter("in_place_breakaway_static_max_angular_speed").value
+        )
+        self.in_place_breakaway_moving_floor = float(
+            self.get_parameter("in_place_breakaway_moving_floor").value
+        )
+        self.in_place_breakaway_ramp_sec = float(
+            self.get_parameter("in_place_breakaway_ramp_sec").value
+        )
+        self.in_place_breakaway_yaw_delta_threshold = float(
+            self.get_parameter("in_place_breakaway_yaw_delta_threshold").value
+        )
+        self.in_place_breakaway_stall_window_sec = float(
+            self.get_parameter("in_place_breakaway_stall_window_sec").value
+        )
         self.dock_cross_track_heading_limit = float(
             self.get_parameter("dock_cross_track_heading_limit").value
+        )
+        self.dock_start_alignment_heading_limit = float(
+            self.get_parameter("dock_start_alignment_heading_limit").value
+        )
+        self.dock_start_alignment_speed_ratio = float(
+            self.get_parameter("dock_start_alignment_speed_ratio").value
         )
         self.dock_on_move_heading_gain = float(
             self.get_parameter("dock_on_move_heading_gain").value
@@ -2183,6 +2215,12 @@ class CapstoneTaskPlanner(Node):
         heading_limit = self.dock_cross_track_heading_limit
         angular_gain = self.dock_on_move_heading_gain
         angular_limit = self.dock_on_move_max_angular_speed
+        alignment_focused = (
+            not near_target
+            and abs(self._normalize_angle(base_heading - current_yaw)) > self.dock_heading_correction_tolerance
+        )
+        if alignment_focused:
+            heading_limit = min(heading_limit, self.dock_start_alignment_heading_limit)
         if near_target:
             heading_limit = self.dock_near_cross_track_heading_limit
             angular_gain = self.dock_near_heading_gain
@@ -2208,7 +2246,10 @@ class CapstoneTaskPlanner(Node):
             base_speed - self.dock_creep_speed
         ) * ramp_progress
 
-        linear_x = base_speed * (self.dock_min_linear_ratio if near_target else 1.0)
+        linear_ratio = self.dock_min_linear_ratio if near_target else 1.0
+        if alignment_focused:
+            linear_ratio = min(linear_ratio, self.dock_start_alignment_speed_ratio)
+        linear_x = base_speed * linear_ratio
         linear_x = min(linear_x, ramped_max_speed)
         if distance <= self.dock_creep_distance:
             linear_x = min(linear_x, self.dock_creep_speed)
@@ -2643,13 +2684,22 @@ class CapstoneTaskPlanner(Node):
         ramp_progress = min(1.0, ramp_elapsed / max(self.dock_ramp_duration_sec, 1e-6))
         ramped_max_speed = self.dock_creep_speed + (self.dock_speed - self.dock_creep_speed) * ramp_progress
 
-        linear_x = self.dock_speed * (self.dock_min_linear_ratio if near_blocker else 1.0)
+        linear_ratio = self.dock_min_linear_ratio if near_blocker else 1.0
+        alignment_focused = (
+            not near_blocker
+            and abs(axis_error) > self.dock_heading_correction_tolerance
+        )
+        if alignment_focused:
+            linear_ratio = min(linear_ratio, self.dock_start_alignment_speed_ratio)
+        linear_x = self.dock_speed * linear_ratio
         linear_x = min(linear_x, ramped_max_speed)
         if along_remaining <= self.dock_creep_distance:
             linear_x = min(linear_x, self.dock_creep_speed)
         heading_limit = self.dock_cross_track_heading_limit
         angular_gain = self.dock_on_move_heading_gain
         angular_limit = self.dock_on_move_max_angular_speed
+        if alignment_focused:
+            heading_limit = min(heading_limit, self.dock_start_alignment_heading_limit)
         if along_remaining <= self.dock_creep_distance:
             heading_limit = self.dock_near_cross_track_heading_limit
             angular_gain = self.dock_near_heading_gain
@@ -4069,8 +4119,7 @@ class CapstoneTaskPlanner(Node):
             min_speed_override = max(min_speed_override, self.lift_align_min_angular_speed)
             final_min_speed_override = max(final_min_speed_override, self.lift_align_min_angular_speed)
             effective_max_speed = min(effective_max_speed, max_speed * 0.6)
-            if not carrying_load:
-                effective_max_speed = max(effective_max_speed, min(0.4, max_speed))
+            effective_max_speed = max(effective_max_speed, min(0.5, max_speed))
             brake_exponent_override = max(brake_exponent_override, 5.0)
             final_brake_exponent_override = max(final_brake_exponent_override, 8.0)
             brake_start_override = max(brake_start_override, stop_tolerance * 6.0)
@@ -4097,6 +4146,10 @@ class CapstoneTaskPlanner(Node):
                     self.loaded_pre_turn_min_angular_speed,
                 )
             if phase == "lift_align":
+                effective_max_speed = max(
+                    effective_max_speed,
+                    min(0.5, max_speed),
+                )
                 min_speed_override = max(
                     min_speed_override,
                     self.lift_align_loaded_min_angular_speed,
@@ -4144,6 +4197,13 @@ class CapstoneTaskPlanner(Node):
                 scaled_floor = min(breakaway_floor * error_scale, effective_max_speed)
                 if abs(angular_z) < scaled_floor:
                     angular_z = math.copysign(scaled_floor, yaw_error)
+        angular_z = self._apply_in_place_rotation_breakaway_boost(
+            phase=phase,
+            current_pose=current_pose,
+            yaw_error=yaw_error,
+            angular_z=angular_z,
+            effective_max_speed=effective_max_speed,
+        )
         self._log_manual_rotation_once_per_second(
             namespace=namespace,
             phase=phase,
@@ -4219,6 +4279,13 @@ class CapstoneTaskPlanner(Node):
             scaled_floor = min(breakaway_floor * error_scale, effective_max_speed)
             if abs(angular_z) < scaled_floor:
                 angular_z = math.copysign(scaled_floor, yaw_error)
+        angular_z = self._apply_in_place_rotation_breakaway_boost(
+            phase=phase,
+            current_pose=current_pose,
+            yaw_error=yaw_error,
+            angular_z=angular_z,
+            effective_max_speed=effective_max_speed,
+        )
         self._log_manual_rotation_once_per_second(
             namespace=namespace,
             phase=phase,
@@ -4295,6 +4362,80 @@ class CapstoneTaskPlanner(Node):
             limited_max_speed = min(limited_max_speed, final_min_speed)
 
         return max(-limited_max_speed, min(limited_max_speed, raw_angular_z))
+
+    def _apply_in_place_rotation_breakaway_boost(
+        self,
+        phase: str,
+        current_pose: tuple[float, float, float],
+        yaw_error: float,
+        angular_z: float,
+        effective_max_speed: float,
+    ) -> float:
+        if self._docking_state is None or abs(yaw_error) <= 1e-6:
+            return angular_z
+
+        now = self.get_clock().now()
+        tracked_phase = self._docking_state.get("rotation_breakaway_phase")
+        tracked_heading = self._docking_state.get("rotation_breakaway_target_heading")
+        target_heading = self._docking_state.get("target_heading")
+        if (
+            tracked_phase != phase
+            or tracked_heading is None
+            or target_heading is None
+            or abs(self._normalize_angle(target_heading - tracked_heading)) > 1e-6
+        ):
+            self._docking_state["rotation_breakaway_phase"] = phase
+            self._docking_state["rotation_breakaway_target_heading"] = target_heading
+            self._docking_state["rotation_breakaway_start_time"] = now
+            self._docking_state["rotation_breakaway_start_yaw"] = current_pose[2]
+            self._docking_state["rotation_breakaway_yaw_changed"] = False
+            self._docking_state["rotation_breakaway_last_progress_time"] = now
+            self._docking_state["rotation_breakaway_last_progress_yaw"] = current_pose[2]
+
+        last_progress_yaw = self._docking_state.get(
+            "rotation_breakaway_last_progress_yaw", current_pose[2]
+        )
+        last_progress_time = self._docking_state.get("rotation_breakaway_last_progress_time", now)
+        progress_delta = abs(self._normalize_angle(current_pose[2] - last_progress_yaw))
+        if progress_delta >= self.in_place_breakaway_yaw_delta_threshold:
+            self._docking_state["rotation_breakaway_last_progress_time"] = now
+            self._docking_state["rotation_breakaway_last_progress_yaw"] = current_pose[2]
+            last_progress_time = now
+
+        start_yaw = self._docking_state.get("rotation_breakaway_start_yaw", current_pose[2])
+        yaw_changed = bool(self._docking_state.get("rotation_breakaway_yaw_changed", False))
+        yaw_delta = abs(self._normalize_angle(current_pose[2] - start_yaw))
+        if not yaw_changed and yaw_delta >= self.in_place_breakaway_yaw_delta_threshold:
+            yaw_changed = True
+            self._docking_state["rotation_breakaway_yaw_changed"] = True
+
+        if yaw_changed:
+            stall_elapsed = max(0.0, (now - last_progress_time).nanoseconds / 1e9)
+            if stall_elapsed >= self.in_place_breakaway_stall_window_sec:
+                yaw_changed = False
+                self._docking_state["rotation_breakaway_yaw_changed"] = False
+                self._docking_state["rotation_breakaway_start_time"] = now
+                self._docking_state["rotation_breakaway_start_yaw"] = current_pose[2]
+
+        boost_floor = self.in_place_breakaway_moving_floor
+        boost_ceiling = effective_max_speed
+        if not yaw_changed:
+            start_time = self._docking_state.get("rotation_breakaway_start_time", now)
+            elapsed = max(0.0, (now - start_time).nanoseconds / 1e9)
+            ramp_progress = min(1.0, elapsed / max(self.in_place_breakaway_ramp_sec, 1e-6))
+            boost_floor = self.in_place_breakaway_start_angular_speed + (
+                (self.in_place_breakaway_static_max_angular_speed - self.in_place_breakaway_start_angular_speed)
+                * ramp_progress
+            )
+            boost_ceiling = max(effective_max_speed, self.in_place_breakaway_static_max_angular_speed)
+        else:
+            boost_ceiling = max(effective_max_speed, self.in_place_breakaway_moving_floor)
+
+        boost_floor = min(boost_floor, boost_ceiling)
+        if abs(angular_z) < boost_floor:
+            angular_z = math.copysign(boost_floor, yaw_error)
+        angular_z = max(-boost_ceiling, min(boost_ceiling, angular_z))
+        return angular_z
 
     @staticmethod
     def _yaw_from_quaternion(z: float, w: float) -> float:

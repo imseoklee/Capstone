@@ -23,13 +23,21 @@ Pallet bins ending with `01` are treated as obstacle pallets.
 - `amr_navigation/`: AMR movement logic, launch files, and navigation configuration
 - `environment/`: Isaac Sim USD environment files
 
-## ROS 2 Build Integration
+## ROS 2 Variant Usage
 
-The `amr_navigation/` package is linked into the existing ROS 2 workspace here:
+This folder is the **two-AMR** planner source.
 
-- `humble_ws/src/capstone/amr_navigation`
+Do not switch `humble_ws/src/capstone/amr_navigation` by hand anymore.
+Use the dedicated overlay environment:
 
-This means you can keep capstone files organized under `Capston_workspace/` while still building from the existing `humble_ws` workspace.
+- two-AMR overlay: `/home/nsl/IsaacSim-ros_workspaces/amr_multi_ws`
+- load script: `/home/nsl/IsaacSim-ros_workspaces/use_multi_amr_env.sh`
+
+If you want the one-AMR version instead, use:
+
+- one-AMR source: `/home/nsl/Capston_workspace_one_amr/amr_navigation`
+- one-AMR overlay: `/home/nsl/IsaacSim-ros_workspaces/amr_one_ws`
+- load script: `/home/nsl/IsaacSim-ros_workspaces/use_one_amr_env.sh`
 
 ## Current Files
 
@@ -39,62 +47,72 @@ This means you can keep capstone files organized under `Capston_workspace/` whil
 
 ## Run Guide
 
-터미널 1: Isaac Sim
+Use this order for the **two-AMR** setup.
 
-Role: open Isaac Sim with ROS 2 bridge and run the simulation stage.
+### Terminal 1: Isaac Sim
 
 ```bash
 export ROS_DOMAIN_ID=0
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 unset FASTRTPS_DEFAULT_PROFILES_FILE
 source /opt/ros/humble/setup.bash
-source ~/IsaacSim-ros_workspaces/humble_ws/install/local_setup.bash
+source /home/nsl/IsaacSim-ros_workspaces/humble_ws/install/local_setup.bash
 ~/isaacsim/isaac-sim.sh --enable isaacsim.ros2.bridge
 ```
 
+After Isaac Sim opens:
 
+- load the stage
+- open Script Editor
+- run `/home/nsl/Capston_workspace/amr_navigation/isaac_lift_bridge.py`
+- press `Play`
 
-# 리프트 연결
-isaac_lift_bridge - script editor로 실행
+### Terminal 2: Nav2 + RViz for Two AMRs
 
-
-터미널 3: iw_hub_navigation 다시 빌드
-역할: 방금 Nav2 controller 수정 반영
-
-cd ~/IsaacSim-ros_workspaces/humble_ws
-source /opt/ros/humble/setup.bash
-colcon build --packages-select amr_navigation
-source ~/IsaacSim-ros_workspaces/humble_ws/install/local_setup.bash
-
-
-터미널 2: Nav2 + RViz 다시 실행
-역할: 수정된 controller로 Nav2 실행
-
-기존 거 켜져 있으면 Ctrl+C로 끄고 다시 실행하세요.
-
+```bash
 export ROS_DOMAIN_ID=0
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 unset FASTRTPS_DEFAULT_PROFILES_FILE
 source /opt/ros/humble/setup.bash
-source ~/IsaacSim-ros_workspaces/humble_ws/install/local_setup.bash
-ros2 launch iw_hub_navigation multiple_robot_iw_hub_navigation.launch.py map:=/home/nsl/Capston_workspace/occupancy_map/maps/Map01.yaml use_rviz:=True
+source /home/nsl/IsaacSim-ros_workspaces/humble_ws/install/local_setup.bash
 
-터미널 4: amr_navigation 다시 실행
-역할: 자동 initial pose + planner 실행
+ros2 launch iw_hub_navigation multiple_robot_iw_hub_navigation.launch.py \
+  map:=/home/nsl/Capston_workspace/occupancy_map/maps/Map01.yaml \
+  use_rviz:=True
+```
 
-기존 거 켜져 있으면 Ctrl+C로 끄고 다시 실행하세요.
+### Terminal 3: Two-AMR Planner
 
-export ROS_DOMAIN_ID=0
-export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-unset FASTRTPS_DEFAULT_PROFILES_FILE
-source /opt/ros/humble/setup.bash
-source ~/IsaacSim-ros_workspaces/humble_ws/install/local_setup.bash
+```bash
+source /home/nsl/IsaacSim-ros_workspaces/use_multi_amr_env.sh
 ros2 launch amr_navigation amr_navigation.launch.py
+```
 
+### Terminal 4: Optional Log Check
 
+```bash
+tail -f /home/nsl/Capston_workspace/iw_hub_ros_log
+```
 
+## Rebuild Guide
+
+If you edit the two-AMR planner in this folder, rebuild the two-AMR overlay only:
+
+```bash
 source /opt/ros/humble/setup.bash
-source ~/IsaacSim-ros_workspaces/humble_ws/install/local_setup.bash
+source /home/nsl/IsaacSim-ros_workspaces/humble_ws/install/local_setup.bash
+cd /home/nsl/IsaacSim-ros_workspaces/amr_multi_ws
+colcon build --packages-select amr_navigation
+```
+
+If you edit the one-AMR planner, rebuild the one-AMR overlay instead:
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/nsl/IsaacSim-ros_workspaces/humble_ws/install/local_setup.bash
+cd /home/nsl/IsaacSim-ros_workspaces/amr_one_ws
+colcon build --packages-select amr_navigation
+```
 
 Mission state 세분화 (총 17곳):
 
@@ -104,6 +122,20 @@ AMR2: WAIT_DELAYED_START → MOVE_TO_PRE_DOCK → APPROACHING_GATE → WAIT_AT_G
 
 
 ## Version History
+
+- version 3
+  - `pre_dock_distance` 변경 `(2.0 -> 2.5)`
+  - **제자리 회전 동작 명시** (`pre_turn_forward`, `lift_align`, `stay_align` 공통)
+    - 정지마찰 깨기: yaw가 움직이기 전까지 회전 명령 floor를 0.7 → 2.0 rad/s로 1초간 ramp 상승
+    - 움직임 인식 (yaw 변화 ≥ 0.01 rad): cmd = `gain × yaw_error`를 `effective_max_speed`로 cap (최소 0.45 rad/s 보장)
+    - **stall 재발동**: 움직임 인식 후에도 0.5초 동안 yaw 변화가 임계값 미만이면 ramp을 처음부터 다시 실행
+    - 신규 파라미터: `in_place_breakaway_stall_window_sec` (기본 0.5초)
+  - **디깅·재배치 시 정렬-이동 방식 조정**
+    - `dock_cross_track_heading_gain` `4.0 -> 3.0` (전진 도킹 시 cross-track 보정에 의한 swerve 감소)
+    - `dock_start_settle_sec` `0.05 -> 0.5`, 적재 시 `loaded_dock_start_settle_sec: 1.0` 추가 (pre_turn 후 잔여 각운동량 해소)
+    - `lift_align_completion_tolerance` `2.5° -> 4°` (lift_align 경계 stuck 방지)
+    - `reverse_brake_exponent: 1.7` 추가 (reverse phase 감속 곡선을 부드럽게)
+    - LOWERING phase: lift_down 검증 timeout 시 무조건 reverse 진입 (영구 stuck 방지)
 
 - version 2
   - 수정사항: 제자리 회전속도 높임 (최소 0.3 -> 0.4)
