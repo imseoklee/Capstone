@@ -1,0 +1,75 @@
+{
+  "status": "running",
+  "updated_ros_time_sec": 1779711388.943,
+  "mission_start_time": 1779710840.772,
+  "mission_end_time": null,
+  "total_processing_time_sec": null,
+  "amr1": {
+    "namespace": "iw_hub_ros",
+    "role": "blocker_remover",
+    "idle_entry_condition": "last order LOWERING (blocker re-placed) complete",
+    "idle_start_time": 1779711388.943,
+    "active_total_sec": 548.171,
+    "nav2_total_sec": 136.196,
+    "manual_total_sec": 67.34,
+    "transport_total_sec": 64.35,
+    "wait_total_sec": 175.501
+  },
+  "amr2": {
+    "namespace": "iw_hub_ros_01",
+    "role": "target_retriever",
+    "idle_entry_condition": "last order target dropped at PackingStation",
+    "idle_start_time": null,
+    "active_total_sec": null,
+    "nav2_total_sec": 137.382,
+    "manual_total_sec": 80.008,
+    "transport_total_sec": 38.001,
+    "wait_total_sec": 21.184
+  },
+  "orders": [
+    {
+      "target_name": "PalletBin_B_02",
+      "blocker_name": "PalletBin_B_01",
+      "amr1": {
+        "nav_to_predock_start": 1779710840.772,
+        "nav_to_predock_end": 1779710976.952,
+        "digging_start": 1779710976.953,
+        "lift_up_complete": 1779711041.292,
+        "stay_zone_arrival": 1779711105.642,
+        "move_to_relocation_start": 1779711281.144,
+        "relocation_dock_complete": 1779711385.942,
+        "relocation_placed": 1779711388.943
+      },
+      "amr2": {
+        "delay_start": 1779710839.761,
+        "delay_end": 1779710860.945,
+        "approaching_gate_start": 1779710954.743,
+        "wait_at_gate_start": 1779710962.342,
+        "resume_to_predock_start": null,
+        "first_pre_dock_arrival": 1779711142.084,
+        "digging_start": 1779711142.085,
+        "lift_up_complete": 1779711222.092,
+        "transport_back_complete": 1779711260.093,
+        "nav_to_packing_start": 1779711260.095,
+        "packing_arrival": null
+      },
+      "amr1_phase_durations_sec": {
+        "Nav2 → pre_dock": 136.18039393424988,
+        "Digging (manual dock + lift up)": 64.3391842842102,
+        "Transport → stay_zone": 64.35031294822693,
+        "Wait at stay_zone": 175.50140237808228,
+        "Move to relocation": 104.79865860939026,
+        "Relocating + LOWERING": 3.000506639480591
+      },
+      "amr2_phase_durations_sec": {
+        "대기 (AMR2 start delay)": 21.184012174606323,
+        "Nav2 → gate (3.5 m precancel)": 93.79742431640625,
+        "Wait at gate (AMR1 clear)": null,
+        "Nav2 resume → pre_dock": null,
+        "Digging (manual dock + lift up)": 80.00753140449524,
+        "Transport reverse → shared pre_dock": 38.001007080078125,
+        "Nav2 → PackingStation": null
+      }
+    }
+  ]
+}

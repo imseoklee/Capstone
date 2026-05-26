@@ -1,0 +1,28 @@
+# colcon workspace artifacts (rebuildable, large)
+colcon_ws/build/
+colcon_ws/install/
+colcon_ws/log/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Runtime logs (regenerated each run)
+iw_hub_ros_log
+iw_hub_ros_01_log
+isaac_lift_bridge_log
+result/result_log
+
+# Runtime IPC files between planner and isaac_lift_bridge
+# (regenerated; content reflects only the last run's state)
+amr_navigation/config/lift_cmd.json
+amr_navigation/config/lift_state.json
+amr_navigation/config/target_visual.json
+amr_navigation/config/pallet_delete.json
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store
+*.swp
