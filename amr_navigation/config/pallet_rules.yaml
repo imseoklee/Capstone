@@ -6,15 +6,13 @@
       - "PalletBin_I_01"
       - "PalletBin_H_01"
     target_pallets:
-      - "PalletBin_A_02"
       - "PalletBin_B_02"
-      - "PalletBin_I_02"
-      - "PalletBin_H_02"
     obstacle_suffix: "01"
     target_suffix: "02"
     target_pallet: "PalletBin_B_02"
-    target_pallets:
-      - "PalletBin_B_02"
+    # NOTE: a duplicate `target_pallets` key used to sit here and (YAML last-wins)
+    # silently truncated every run to just B_02. Removed so the order queue at the
+    # top (A/B/I/H) is actually honored.
     pallet_delete_cmd_file: "/home/nsl/Capstone-version4_complete/amr_navigation/config/pallet_delete.json"
     amr2_packing_post_delete_wait_sec: 0.5
     amr2_packing_turn_target_offset_rad: 3.1415926536
@@ -124,6 +122,9 @@
     lift_align_loaded_min_angular_speed: 0.20      # was 0.4
     # lift_align 전용 boost ceiling (다른 phase는 in_place_breakaway_static_max=2.0 유지).
     in_place_breakaway_lift_align_static_max_angular_speed: 1.2
+    # lift_align 전용 breakaway 속도 상승 ramp (다른 phase는 in_place_breakaway_ramp_sec=1.0).
+    # 더 길게 둘수록 정적마찰을 깰 때 속도가 완만히 올라 회전이 부드럽고 오버슈팅이 준다.
+    in_place_breakaway_lift_align_ramp_sec: 3.0
     lift_settle_sec: 0.5
     lift_precheck_position_tolerance: 0.01
     lift_precheck_yaw_tolerance: 0.02

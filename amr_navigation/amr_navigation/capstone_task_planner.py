@@ -148,6 +148,8 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter(
             "in_place_breakaway_lift_align_static_max_angular_speed", 1.2
         )
+        # lift_align 전용 breakaway 속도 상승 ramp (다른 phase는 in_place_breakaway_ramp_sec).
+        self.declare_parameter("in_place_breakaway_lift_align_ramp_sec", 3.0)
         self.declare_parameter("lift_settle_sec", 1.0)
         self.declare_parameter("lift_precheck_position_tolerance", 0.01)
         self.declare_parameter("lift_precheck_yaw_tolerance", 0.02)
@@ -518,6 +520,9 @@ class CapstoneTaskPlanner(Node):
                 "in_place_breakaway_lift_align_static_max_angular_speed"
             ).value
         )
+        self.in_place_breakaway_lift_align_ramp_sec = float(
+            self.get_parameter("in_place_breakaway_lift_align_ramp_sec").value
+        )
         self.lift_settle_sec = float(self.get_parameter("lift_settle_sec").value)
         self.lift_precheck_position_tolerance = float(
             self.get_parameter("lift_precheck_position_tolerance").value
@@ -685,6 +690,11 @@ class CapstoneTaskPlanner(Node):
         self._amcl_message_counts: dict[str, int] = {}
         self._amcl_first_msg_times: dict[str, object] = {}
         self._latest_amcl_pose_by_namespace: dict[str, tuple[float, float, float]] = {}
+        # Per-robot path length, integrated from successive AMCL poses while a
+        # mission is active. Used as a "cost of collaboration" KPI in the result
+        # report (distance_total_m) alongside the timing totals.
+        self._distance_total_by_namespace: dict[str, float] = {}
+        self._distance_last_pose_by_namespace: dict[str, tuple[float, float]] = {}
         self._amcl_subscriptions = []
         self._docking_state = None
         self._mission_state = None
@@ -744,6 +754,9 @@ class CapstoneTaskPlanner(Node):
             msg.pose.pose.position.y,
             yaw,
         )
+        self._accumulate_distance(
+            namespace, msg.pose.pose.position.x, msg.pose.pose.position.y
+        )
         count = self._amcl_message_counts.get(namespace, 0) + 1
         self._amcl_message_counts[namespace] = count
         if namespace not in self._amcl_first_msg_times:
@@ -761,6 +774,24 @@ class CapstoneTaskPlanner(Node):
                 "/%s/amcl_pose reached %d messages."
                 % (namespace, self.amcl_ready_min_messages)
             )
+
+    def _accumulate_distance(self, namespace: str, x: float, y: float) -> None:
+        """Integrate per-robot path length from successive AMCL poses.
+
+        Only accumulates while a mission is active (so idle localization drift is
+        not counted) and rejects single-step jumps > 0.5 m, which are AMCL
+        relocalization snaps rather than real travel.
+        """
+        last = self._distance_last_pose_by_namespace.get(namespace)
+        self._distance_last_pose_by_namespace[namespace] = (x, y)
+        if last is None or self._mission_state is None:
+            return
+        step = math.hypot(x - last[0], y - last[1])
+        if step > 0.5:
+            return
+        self._distance_total_by_namespace[namespace] = (
+            self._distance_total_by_namespace.get(namespace, 0.0) + step
+        )
 
     def _get_robot_mission_state(self, namespace: str | None) -> str | None:
         if namespace is None or self._mission_state is None:
@@ -1313,6 +1344,12 @@ class CapstoneTaskPlanner(Node):
             f"| Stay/Wait 대기 시간 | `{amr1_cum['wait']:.3f} s` | "
             f"`{amr2_cum['wait']:.3f} s` |"
         )
+        amr1_distance = self._distance_total_by_namespace.get(amr1_namespace, 0.0)
+        amr2_distance = self._distance_total_by_namespace.get(amr2_namespace, 0.0)
+        md.append(
+            f"| 이동 거리 (경로 적산) | `{amr1_distance:.3f} m` | "
+            f"`{amr2_distance:.3f} m` |"
+        )
         md.append(
             "| 활성 시간 (주문 시작 → idle) | "
             f"`{self._format_seconds(amr1_active_sec)}` | "
@@ -1392,6 +1429,9 @@ class CapstoneTaskPlanner(Node):
                 "manual_total_sec": round(amr1_cum["manual"], 3),
                 "transport_total_sec": round(amr1_cum["transport"], 3),
                 "wait_total_sec": round(amr1_cum["wait"], 3),
+                "distance_total_m": round(
+                    self._distance_total_by_namespace.get(amr1_namespace, 0.0), 3
+                ),
             },
             "amr2": {
                 "namespace": amr2_namespace,
@@ -1410,6 +1450,9 @@ class CapstoneTaskPlanner(Node):
                 "manual_total_sec": round(amr2_cum["manual"], 3),
                 "transport_total_sec": round(amr2_cum["transport"], 3),
                 "wait_total_sec": round(amr2_cum["wait"], 3),
+                "distance_total_m": round(
+                    self._distance_total_by_namespace.get(amr2_namespace, 0.0), 3
+                ),
             },
             "orders": payload_orders,
         }
@@ -5661,7 +5704,14 @@ class CapstoneTaskPlanner(Node):
         if not yaw_changed:
             start_time = self._docking_state.get("rotation_breakaway_start_time", now)
             elapsed = max(0.0, (now - start_time).nanoseconds / 1e9)
-            ramp_progress = min(1.0, elapsed / max(self.in_place_breakaway_ramp_sec, 1e-6))
+            # lift_align: ramp the breakaway speed up more slowly so the rotation
+            # breaks static friction gently and does not snap/overshoot the target.
+            ramp_sec = (
+                self.in_place_breakaway_lift_align_ramp_sec
+                if phase == "lift_align"
+                else self.in_place_breakaway_ramp_sec
+            )
+            ramp_progress = min(1.0, elapsed / max(ramp_sec, 1e-6))
             boost_floor = self.in_place_breakaway_start_angular_speed + (
                 (phase_static_max - self.in_place_breakaway_start_angular_speed)
                 * ramp_progress

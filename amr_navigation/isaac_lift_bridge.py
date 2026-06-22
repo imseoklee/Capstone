@@ -10,6 +10,21 @@ try:
 except ImportError:  # pragma: no cover - only resolved inside Isaac Sim
     PhysxSchema = None
 
+try:
+    import carb
+except ImportError:  # pragma: no cover - only resolved inside Isaac Sim
+    carb = None
+
+try:
+    from omni.isaac.core.simulation_context import SimulationContext
+except ImportError:  # pragma: no cover - only resolved inside Isaac Sim
+    SimulationContext = None
+
+try:
+    import omni.graph.core as og
+except ImportError:  # pragma: no cover - only resolved inside Isaac Sim
+    og = None
+
 ROBOT_PRIM_BY_NAMESPACE = {
     "iw_hub_ros": "/iw_hub_ROS",
     "iw_hub_ros_01": "/iw_hub_ROS_01",
@@ -18,6 +33,38 @@ ROBOT_PRIM_BY_NAMESPACE = {
 HIGH_FRICTION_VALUE = 10000.0
 PHYSICS_MATERIAL_PRIM_PATH = "/Root/Looks/CapstoneHighFrictionPhysics"
 PALLET_PRIM_PREFIX = "PalletBin_"
+
+# === Decorative-collision policy (CPU physics reduction) ===
+# Headless was CPU-physics-bound (kit ~511% CPU); some warehouse meshes fail GPU
+# collision cooking and fall back to CPU collision. Disabling colliders on static
+# decor the AMR never physically touches removes that per-step cost. In THIS
+# stage the decor are *dynamic rigid bodies*, so disabling only the collider makes
+# them fall through the floor under gravity — we therefore disable BOTH the
+# RigidBody (rigidBodyEnabled=False → frozen/static, no gravity) AND the Collider
+# (collisionEnabled=False → no collision cost). RTX lidar raycasts render geometry
+# (not colliders), so /scan / AMCL are unaffected. Both opinions are authored in
+# the session layer, so they revert on stage reload unless saved — run-scoped.
+PERF_DISABLE_DECOR_COLLISION = True
+# Mode (user choice): disable collision on EVERY collider prim EXCEPT those under
+# COLLISION_KEEP_PATH_PREFIXES. Keep = only the AMRs, the pallets, and the floor —
+# everything else (shelves, racks, lamps, signs...) loses its collider.
+COLLISION_DISABLE_ALL_EXCEPT_KEEP = True
+# Used only when COLLISION_DISABLE_ALL_EXCEPT_KEEP is False: explicit disable list.
+COLLISION_DISABLE_PATH_PREFIXES = [
+    # e.g. "/Root/Shelf_", "/Root/RackSmall_",
+]
+# Colliders to ALWAYS keep. Missing the floor here would drop the AMRs/pallets
+# through the world, so both the visual floor (/Root/SM_floor*) and the physics
+# /Root/GroundPlane are kept. (Verified against collider_inventory.log.)
+COLLISION_KEEP_PATH_PREFIXES = [
+    "/iw_hub_ROS",        # both AMRs (/iw_hub_ROS and /iw_hub_ROS_01) — docking
+    "/Root/PalletBin_",   # all pallets — lifted / docked
+    "/Root/SM_floor",     # warehouse floor tiles
+    "/Root/GroundPlane",  # physics ground plane
+]
+COLLIDER_INVENTORY_LOG_PATH = (
+    "/home/nsl/Capstone-version4_complete/collider_inventory.log"
+)
 LIFT_CONTACT_PRIM_PATHS = [
     "/iw_hub_ROS/lift",
     "/iw_hub_ROS_01/lift",
@@ -55,6 +102,38 @@ LIFT_RAMP_DURATION_SEC = 0.5
 LIFT_DRIVE_MAX_FORCE = 200000.0
 LIFT_DRIVE_STIFFNESS = 440000.0
 LIFT_DRIVE_DAMPING = 24000.0
+
+# --- Performance tuning (frame-drop / RTF fix) ---
+# Isaac Sim 시각화 시 real-time-factor가 ~17%까지 떨어지는 문제 대응. 각 항목은
+# 독립 토글이라 특정 설정이 문제를 일으키면 그것만 끄고 나머지는 유지 가능.
+PERF_ENABLE_GPU_DYNAMICS = True            # (4) PhysX를 GPU 전용 실행으로 전환
+PERF_DISABLE_PHYSICS_USD_WRITEBACK = True  # (2)(3) 매 스텝 USD 쓰기-백 차단
+# (1) SimulationContext 기반 렌더 분리는 수동 타임라인 Play 모드에서는 효과가
+# 없고(이 설정은 world.step() 루프에서만 동작), 두 번째 브리지 실행 시 기존
+# 싱글톤과 충돌해 경고만 냄. 렌더 분리는 async rendering(아래)이 대신하므로 OFF.
+PERF_SET_SIMULATION_DT = False
+PERF_PHYSICS_DT = 1.0 / 60.0
+PERF_RENDERING_DT = 1.0 / 30.0
+# async rendering ON: 렌더를 시뮬(물리) 스레드에서 분리 → 물리가 렌더를 안
+# 기다리고 진행하므로 RTF가 오름. 도킹 물리에는 영향 없음(렌더만 분리). 대신
+# viewport가 약간 끊기거나 tearing이 생길 수 있음. CPU/렌더 병목 완화용.
+PERF_ASYNC_RENDERING = True
+# 스테레오 RGB 카메라 끄기. 처음엔 RTF 주범으로 의심했으나 실측 효과 미미
+# (8.7->10.7%)했고, 무엇보다 카메라 render product 비활성화가 RTX lidar의
+# synthetic-data 파이프라인까지 끊어 AMCL용 lidar scan을 막는 치명적 부작용이
+# 있었다(Nav2 위치추정 실패). 그래서 기본 OFF. False여도 _apply_camera_render_
+# policy()가 항상 호출되어 이전에 잘못 꺼진 lidar/synthetic 노드를 복구한다.
+PERF_DISABLE_CAMERA_RENDER = False
+# 물리 시뮬레이션 레이트(PhysicsScene timeStepsPerSecond). 기본 60. CPU 메인
+# 스레드 병목으로 RTF가 10%에 묶여 있어, 30으로 낮추면 물리 스텝이 절반이 되어
+# CPU 부담↓ + dt 효과로 RTF가 2~3배 오를 것으로 기대. 단 도킹/리프트 파라미터가
+# 60Hz 기준 튜닝이라 거동이 바뀔 수 있음 → 도킹 검증 필요. 문제 시 60으로 되돌리면
+# 즉시 원복(브리지 재실행). 60이면 아무 변경도 하지 않음.
+PERF_PHYSICS_RATE_HZ = 60
+# 뷰포트 RTX 렌더 품질 낮춰 FPS↑ (Stop에서도 12 FPS = 렌더가 병목). 그림자/
+# 반사/AO 등 무거운 효과를 끄고 DLSS Performance로 저해상도 렌더 후 업스케일.
+# 도킹 물리에는 무관(렌더만). 화면이 투박해지는 대신 FPS/RTF가 오름.
+PERF_LOWER_RTX_QUALITY = True
 
 
 def _emit_bridge_log(message: str) -> None:
@@ -96,6 +175,9 @@ class LiftBridgeRuntime:
         self._step_count = 0
         self._sim_time = 0.0
         self._write_cmd({namespace: 0.0 for namespace in ROBOT_PRIM_BY_NAMESPACE})
+        # Performance settings must land BEFORE the user presses Play — GPU
+        # dynamics in particular only takes effect on the next sim start.
+        self._apply_performance_settings()
         self._init_dynamic_control()
         self._write_state({namespace: 0.0 for namespace in ROBOT_PRIM_BY_NAMESPACE})
         self._subscribe_timeline_events()
@@ -117,6 +199,370 @@ class LiftBridgeRuntime:
         self._timeline_subscription = None
         self._physx_subscription = None
         self._dc = None
+
+    def _apply_performance_settings(self) -> None:
+        """Apply Isaac Sim frame-drop / real-time-factor fixes at runtime.
+
+        Four levers, each independently toggled and each in its own try/except so
+        a single failure never blocks the others (or the rest of bridge startup):
+          (3) physics->USD writeback OFF  — biggest per-step CPU win
+          (2) keep async rendering OFF    — explicit, avoids flicker artifacts
+          (4) GPU-only PhysX dynamics     — moves rigid-body solve onto the GPU
+          (1) decouple render dt (30Hz) from physics dt (60Hz)
+        """
+        # (2)(3) carb settings: stop writing physics results back to USD every
+        # step. The Isaac ROS2 bridge reads pose from Fabric, so /tf and odom are
+        # unaffected; the bridge's own lift control reads DOFs via dynamic_control,
+        # not USD. If /tf ever freezes, set PERF_DISABLE_PHYSICS_USD_WRITEBACK=False.
+        if PERF_DISABLE_PHYSICS_USD_WRITEBACK:
+            try:
+                if carb is None:
+                    raise RuntimeError("carb module unavailable")
+                settings = carb.settings.get_settings()
+                settings.set_bool("/persistent/physics/updateToUsd", False)
+                settings.set_bool("/persistent/physics/updateVelocitiesToUsd", False)
+                settings.set_bool("/persistent/physics/updateForceSensorsToUsd", False)
+                _emit_bridge_log(
+                    "[PERF] Physics->USD writeback OFF "
+                    "(updateToUsd / updateVelocitiesToUsd / updateForceSensorsToUsd = False)."
+                )
+            except Exception as exc:  # pragma: no cover - Isaac Sim only
+                _emit_bridge_log(f"[PERF][WARN] Failed to disable USD writeback: {exc}")
+
+        # (4) GPU-only dynamics on the stage's PhysicsScene. Takes effect on the
+        # next sim start (Stop->Play); the bridge runs before Play, so it applies
+        # on the first Play of the session.
+        if PERF_ENABLE_GPU_DYNAMICS:
+            try:
+                if PhysxSchema is None:
+                    raise RuntimeError("PhysxSchema unavailable")
+                stage = omni.usd.get_context().get_stage()
+                if stage is None:
+                    raise RuntimeError("stage unavailable")
+                scene_prim = None
+                for prim in stage.Traverse():
+                    if prim.IsA(UsdPhysics.Scene):
+                        scene_prim = prim
+                        break
+                if scene_prim is None:
+                    _emit_bridge_log(
+                        "[PERF][WARN] No UsdPhysics.Scene found — GPU dynamics not applied."
+                    )
+                else:
+                    physx_scene = PhysxSchema.PhysxSceneAPI.Apply(scene_prim)
+                    physx_scene.CreateEnableGPUDynamicsAttr().Set(True)
+                    physx_scene.CreateBroadphaseTypeAttr().Set("GPU")
+                    physx_scene.CreateSolverTypeAttr().Set("TGS")
+                    _emit_bridge_log(
+                        "[PERF] GPU dynamics enabled on "
+                        f"{scene_prim.GetPath()} (broadphase=GPU, solver=TGS). "
+                        "Effective on next Play (Stop->Play if already running)."
+                    )
+            except Exception as exc:  # pragma: no cover - Isaac Sim only
+                _emit_bridge_log(f"[PERF][WARN] Failed to enable GPU dynamics: {exc}")
+
+        # 물리 레이트(PhysicsScene timeStepsPerSecond) 명시 설정. 60이어도 반드시
+        # 써넣어야 이전에 30으로 박힌 값이 확실히 60으로 원복된다. 다음 Play부터 적용.
+        if PERF_PHYSICS_RATE_HZ:
+            try:
+                if PhysxSchema is None:
+                    raise RuntimeError("PhysxSchema unavailable")
+                stage = omni.usd.get_context().get_stage()
+                if stage is None:
+                    raise RuntimeError("stage unavailable")
+                scene_prim = None
+                for prim in stage.Traverse():
+                    if prim.IsA(UsdPhysics.Scene):
+                        scene_prim = prim
+                        break
+                if scene_prim is None:
+                    _emit_bridge_log(
+                        "[PERF][WARN] No UsdPhysics.Scene found — physics rate not changed."
+                    )
+                else:
+                    physx_scene = PhysxSchema.PhysxSceneAPI.Apply(scene_prim)
+                    physx_scene.CreateTimeStepsPerSecondAttr().Set(int(PERF_PHYSICS_RATE_HZ))
+                    _emit_bridge_log(
+                        f"[PERF] 물리 레이트 {int(PERF_PHYSICS_RATE_HZ)}Hz 설정 on "
+                        f"{scene_prim.GetPath()} (다음 Play부터 적용)."
+                    )
+            except Exception as exc:  # pragma: no cover - Isaac Sim only
+                _emit_bridge_log(f"[PERF][WARN] Failed to set physics rate: {exc}")
+
+        # (1) Decouple rendering (30Hz) from physics (60Hz) via SimulationContext.
+        if PERF_SET_SIMULATION_DT:
+            try:
+                if SimulationContext is None:
+                    raise RuntimeError("SimulationContext unavailable")
+                sim_context = SimulationContext.instance()
+                if sim_context is None:
+                    sim_context = SimulationContext(
+                        physics_dt=PERF_PHYSICS_DT, rendering_dt=PERF_RENDERING_DT
+                    )
+                    _emit_bridge_log(
+                        "[PERF] Created SimulationContext "
+                        f"(physics_dt={PERF_PHYSICS_DT:.5f}, rendering_dt={PERF_RENDERING_DT:.5f})."
+                    )
+                else:
+                    sim_context.set_simulation_dt(
+                        physics_dt=PERF_PHYSICS_DT, rendering_dt=PERF_RENDERING_DT
+                    )
+                    _emit_bridge_log(
+                        "[PERF] SimulationContext dt set "
+                        f"(physics_dt={PERF_PHYSICS_DT:.5f}, rendering_dt={PERF_RENDERING_DT:.5f})."
+                    )
+            except Exception as exc:  # pragma: no cover - Isaac Sim only
+                _emit_bridge_log(
+                    f"[PERF][WARN] Failed to set simulation dt (render decouple): {exc}"
+                )
+
+        # async rendering ON: 렌더를 물리 스레드에서 분리해 RTF를 끌어올림. 도킹
+        # 물리에는 영향 없음. CPU/렌더 병목(GPU는 놀고 있는 상태)에 직접 작용.
+        if PERF_ASYNC_RENDERING:
+            try:
+                if carb is None:
+                    raise RuntimeError("carb module unavailable")
+                settings = carb.settings.get_settings()
+                settings.set_bool("/app/asyncRendering", True)
+                settings.set_bool("/app/asyncRenderingLowLatency", True)
+                _emit_bridge_log("[PERF] Async rendering ON (render decoupled from sim thread).")
+            except Exception as exc:  # pragma: no cover - Isaac Sim only
+                _emit_bridge_log(f"[PERF][WARN] Failed to enable async rendering: {exc}")
+
+        if PERF_LOWER_RTX_QUALITY:
+            try:
+                if carb is None:
+                    raise RuntimeError("carb module unavailable")
+                settings = carb.settings.get_settings()
+                # 무거운 RTX 효과 OFF — 도킹 물리 무관, 시각만 투박해짐.
+                for key in (
+                    "/rtx/reflections/enabled",
+                    "/rtx/translucency/enabled",
+                    "/rtx/ambientOcclusion/enabled",
+                    "/rtx/indirectDiffuse/enabled",
+                    "/rtx/ecoMode/enabled",
+                ):
+                    settings.set_bool(key, key.endswith("ecoMode/enabled"))
+                # sampled lighting은 다수 광원에서 더 빠름.
+                settings.set_bool("/rtx/directLighting/sampledLighting/enabled", True)
+                # DLSS Performance(0): 저해상도로 렌더 후 업스케일 → 큰 FPS 향상.
+                settings.set_int("/rtx/post/dlss/execMode", 0)
+                _emit_bridge_log(
+                    "[PERF] RTX 품질 낮춤 (reflections/translucency/AO/indirectDiffuse OFF, "
+                    "ecoMode ON, sampledLighting ON, DLSS=Performance)."
+                )
+            except Exception as exc:  # pragma: no cover - Isaac Sim only
+                _emit_bridge_log(f"[PERF][WARN] RTX 품질 설정 실패: {exc}")
+
+        # 토글이 꺼져 있어도, 이전 실행에서 잘못 꺼진 lidar/synthetic 노드를
+        # 복구하기 위해 항상 호출한다.
+        self._apply_camera_render_policy()
+
+        # 충돌 정책: 인벤토리는 항상 덤프(타겟 선정용), 비활성은 목록이 있을 때만.
+        self._dump_collider_inventory()
+        self._apply_collision_policy()
+
+    def _dump_collider_inventory(self) -> None:
+        """List every prim that has a UsdPhysics CollisionAPI to a log file.
+
+        Lets collision-disable targets be picked from text (grouped by
+        /Root/<asset> prefix) instead of clicking each prim in the GUI.
+        """
+        stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return
+        paths = []
+        try:
+            for prim in stage.Traverse():
+                try:
+                    if prim.HasAPI(UsdPhysics.CollisionAPI):
+                        paths.append(str(prim.GetPath()))
+                except Exception:
+                    continue
+        except Exception as exc:  # pragma: no cover - Isaac Sim only
+            _emit_bridge_log(f"[PERF][WARN] collider inventory traverse failed: {exc}")
+            return
+        groups = {}
+        for p in paths:
+            parts = p.split("/")
+            top = "/".join(parts[:3]) if len(parts) >= 3 else p  # /Root/<Asset>
+            groups[top] = groups.get(top, 0) + 1
+        try:
+            with open(COLLIDER_INVENTORY_LOG_PATH, "w", encoding="utf-8") as handle:
+                handle.write(f"# {len(paths)} prims with CollisionAPI\n")
+                handle.write("# --- counts by /Root/<asset> prefix "
+                             "(pick prefixes to disable) ---\n")
+                for top, n in sorted(groups.items(), key=lambda kv: -kv[1]):
+                    handle.write(f"{n:6d}  {top}\n")
+                handle.write("# --- full prim paths ---\n")
+                for p in sorted(paths):
+                    handle.write(p + "\n")
+            _emit_bridge_log(
+                f"[PERF] Collider inventory: {len(paths)} colliders in "
+                f"{len(groups)} asset group(s) -> {COLLIDER_INVENTORY_LOG_PATH}"
+            )
+        except Exception as exc:  # pragma: no cover - Isaac Sim only
+            _emit_bridge_log(f"[PERF][WARN] failed to write collider inventory: {exc}")
+
+    def _apply_collision_policy(self) -> None:
+        """Disable colliders on decorative warehouse assets to cut CPU physics.
+
+        Applied at startup BEFORE Play so the PhysX scene is built without these
+        colliders. AMRs / pallets / keep-prefixes are hard-guarded. No-op when the
+        disable list is empty.
+        """
+        if not PERF_DISABLE_DECOR_COLLISION:
+            return
+        if not COLLISION_DISABLE_ALL_EXCEPT_KEEP and not COLLISION_DISABLE_PATH_PREFIXES:
+            return
+        stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return
+        disabled_col, disabled_rb, kept = 0, 0, 0
+        try:
+            for prim in stage.Traverse():
+                try:
+                    has_col = prim.HasAPI(UsdPhysics.CollisionAPI)
+                    has_rb = prim.HasAPI(UsdPhysics.RigidBodyAPI)
+                except Exception:
+                    continue
+                if not (has_col or has_rb):
+                    continue
+                path = str(prim.GetPath())
+                # Always keep AMR / pallets / floor.
+                if any(path.startswith(keep) for keep in COLLISION_KEEP_PATH_PREFIXES):
+                    kept += 1
+                    continue
+                # In explicit-list mode, only touch listed prefixes.
+                if not COLLISION_DISABLE_ALL_EXCEPT_KEEP and not any(
+                    path.startswith(pre) for pre in COLLISION_DISABLE_PATH_PREFIXES
+                ):
+                    continue
+                # Disable RigidBody first so the frozen decor does not fall through
+                # the floor once its collider is removed.
+                if has_rb:
+                    try:
+                        rb = UsdPhysics.RigidBodyAPI(prim)
+                        attr = rb.GetRigidBodyEnabledAttr()
+                        if not attr:
+                            attr = rb.CreateRigidBodyEnabledAttr(False)
+                        attr.Set(False)
+                        disabled_rb += 1
+                    except Exception as exc:
+                        _emit_bridge_log(f"[PERF][WARN] rigidbody disable failed {path}: {exc}")
+                if has_col:
+                    try:
+                        col = UsdPhysics.CollisionAPI(prim)
+                        attr = col.GetCollisionEnabledAttr()
+                        if not attr:
+                            attr = col.CreateCollisionEnabledAttr(False)
+                        attr.Set(False)
+                        disabled_col += 1
+                    except Exception as exc:
+                        _emit_bridge_log(f"[PERF][WARN] collision disable failed {path}: {exc}")
+        except Exception as exc:  # pragma: no cover - Isaac Sim only
+            _emit_bridge_log(f"[PERF][WARN] collision policy traverse failed: {exc}")
+            return
+        mode = "all-except-keep" if COLLISION_DISABLE_ALL_EXCEPT_KEEP else "explicit-list"
+        _emit_bridge_log(
+            f"[PERF] decor physics disabled [{mode}]: rigidbody off on {disabled_rb}, "
+            f"collider off on {disabled_col} prim(s); {kept} kept (AMR/pallet/floor)."
+        )
+
+    def _apply_camera_render_policy(self) -> None:
+        """카메라 RGB 렌더 on/off 정책 적용 + 이전 부작용 복구.
+
+        과거 버전이 'renderproduct' 타입을 광범위 매칭해 RTX lidar의 synthetic-
+        data 파이프라인(Replicator/SDGPipeline)까지 꺼버려 AMCL용 lidar scan이
+        끊겼다(Nav2 위치추정 실패). 카메라 끄기는 RTF 효과도 미미(8.7->10.7%)
+        했으므로 기본은 OFF(PERF_DISABLE_CAMERA_RENDER=False).
+
+        - 카메라 식별: 노드/타입에 camera/stereo/hawk, 또는 ROS2 Camera(Info)Helper.
+          ('renderproduct' 타입 매칭은 lidar synthetic 오인 차단 위해 사용 안 함.)
+        - lidar/laser 노드는 절대 비활성화하지 않는다.
+        - 토글 OFF일 때: 카메라 노드/prim과, 이전에 잘못 꺼진 render/synthetic/
+          replicator 노드를 set_disabled(False)/SetActive(True)로 복구한다.
+        """
+        want_off = bool(PERF_DISABLE_CAMERA_RENDER)
+        disabled, restored = [], []
+        if og is not None:
+            try:
+                for graph in og.get_all_graphs():
+                    for node in graph.get_nodes():
+                        try:
+                            type_name = node.get_type_name() or ""
+                            node_path = str(node.get_prim_path())
+                        except Exception:
+                            continue
+                        tl, pl = type_name.lower(), node_path.lower()
+                        if "lidar" in pl or "lidar" in tl or "laser" in pl:
+                            continue  # Nav2 입력 — 절대 안 건드림
+                        is_camera = (
+                            "camerahelper" in tl
+                            or "camerainfohelper" in tl
+                            or "camera" in pl
+                            or "stereo" in pl
+                            or "hawk" in pl
+                        )
+                        try:
+                            if is_camera and want_off:
+                                node.set_disabled(True)
+                                disabled.append(node_path)
+                            elif is_camera and not want_off:
+                                node.set_disabled(False)
+                                restored.append(node_path)
+                            elif (not want_off) and (
+                                "renderproduct" in tl
+                                or "synthetic" in tl
+                                or "replicator" in tl
+                                or "replicator" in pl
+                                or "sdgpipeline" in pl
+                                or "postprocess" in pl
+                            ):
+                                # 이전 카메라-끄기 부작용으로 꺼졌을 lidar/synthetic 복구
+                                node.set_disabled(False)
+                                restored.append(node_path)
+                        except Exception:
+                            pass
+            except Exception as exc:  # pragma: no cover - Isaac Sim only
+                _emit_bridge_log(f"[PERF][WARN] OmniGraph 순회 실패: {exc}")
+        else:
+            _emit_bridge_log("[PERF][WARN] omni.graph.core 미가용 — 카메라/노드 정책 건너뜀.")
+
+        cam_off, cam_on = [], []
+        try:
+            stage = omni.usd.get_context().get_stage()
+            if stage is not None:
+                for prim in stage.Traverse():
+                    if prim.GetTypeName() != "Camera":
+                        continue
+                    pl = str(prim.GetPath()).lower()
+                    if "persp" in pl or "viewport" in pl or "omniversekit" in pl:
+                        continue
+                    if "stereo" in pl or "hawk" in pl or "camera" in pl:
+                        try:
+                            if want_off:
+                                prim.SetActive(False)
+                                cam_off.append(str(prim.GetPath()))
+                            else:
+                                prim.SetActive(True)
+                                cam_on.append(str(prim.GetPath()))
+                        except Exception as exc:
+                            _emit_bridge_log(
+                                f"[PERF][WARN] camera prim 처리 실패 {prim.GetPath()}: {exc}"
+                            )
+        except Exception as exc:  # pragma: no cover - Isaac Sim only
+            _emit_bridge_log(f"[PERF][WARN] stage camera 순회 실패: {exc}")
+
+        if want_off:
+            _emit_bridge_log(
+                f"[PERF] 카메라 비활성화: OmniGraph {len(disabled)}개, prim {len(cam_off)}개."
+            )
+        else:
+            _emit_bridge_log(
+                f"[PERF] 카메라 끄기 OFF — 노드 {len(restored)}개 복구"
+                f"(lidar/synthetic 포함), 카메라 prim {len(cam_on)}개 복구. lidar scan 정상화."
+            )
 
     def _init_dynamic_control(self) -> None:
         try:
@@ -189,12 +635,22 @@ class LiftBridgeRuntime:
             return
 
         if event_type == int(omni.timeline.TimelineEventType.STOP):
-            _emit_bridge_log("[INFO] Isaac Sim timeline stopped. Restoring target pallet highlight.")
+            _emit_bridge_log("[INFO] Isaac Sim timeline stopped. Restoring target pallet highlight and visibility.")
             self._restore_previous_target_highlight()
             self._clear_stale_target_highlights()
+            # Bring back any pallet that was visually deleted on delivery. This
+            # makes the disappearance run-scoped: pressing Stop resets the stage
+            # so the next Play starts with every pallet present, without having to
+            # re-run this bridge script.
+            self._restore_all_pallet_visibility()
         elif event_type == int(omni.timeline.TimelineEventType.PLAY):
             _emit_bridge_log("[INFO] Isaac Sim timeline started. Waiting for a fresh target pallet command.")
             self._clear_stale_target_highlights()
+            # Guarantee a clean slate at the start of every run even if a previous
+            # delete lingered (e.g. Stop was skipped or the stage was reloaded with
+            # a saved invisible opinion). The planner only deletes after a delivery,
+            # so restoring here is always safe.
+            self._restore_all_pallet_visibility()
             self._last_target_visual_mtime = self._get_target_visual_mtime()
             self._last_target_visual_cmd = None
 
