@@ -1,11 +1,15 @@
 import importlib.util
+import os
 import sys
 
 import omni
 from pxr import Usd, UsdGeom
 
-CAPSTONE_LOGIC_PATH = (
-    "/home/nsl/Capston_workspace/amr_navigation/amr_navigation/capstone_logic.py"
+CAPSTONE_LOGIC_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "amr_navigation",
+    "amr_navigation",
+    "capstone_logic.py",
 )
 
 spec = importlib.util.spec_from_file_location("capstone_logic", CAPSTONE_LOGIC_PATH)

@@ -20,5 +20,5 @@ It now includes:
 
 - top-level `PalletBin_*` prim loading from `Map01_prim_structure.txt`
 - target-to-blocker mapping based on the `*_02 -> *_01` naming rule
-- spawn information for `/iw_hub_ROS` and `/iw_hub_ROS_01`
+- spawn information for `/iw_hub_ROS` only
 - closest-AMR selection for the blocker pallet

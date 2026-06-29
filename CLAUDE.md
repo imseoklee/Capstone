@@ -4,12 +4,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this project is
 
-Capstone scenario where two AMRs cooperate in Isaac Sim + ROS 2 Humble + Nav2 to "dig" target pallets out of warehouse rows. For any pallet line `<L>`, `PalletBin_<L>_01` is the blocker (in front), `PalletBin_<L>_02` is the target. AMR1 extracts the blocker → holds at stay_zone → AMR2 retrieves the target → AMR1 places the blocker into the former target slot. Goal is one standardized algorithm that works for any pallet line.
+Capstone scenario where a single AMR operates in Isaac Sim + ROS 2 Humble + Nav2 to handle blocker and target pallet movements in a warehouse row. For any pallet line `<L>`, `PalletBin_<L>_01` is the blocker (in front) and `PalletBin_<L>_02` is the target. The robot extracts the blocker, holds it, and later relocates it. Goal is one standardized algorithm that works for any pallet line.
 
 ## Workspace layout (important)
 
-- Project root: `/home/nsl/Capston_workspace/`
-- The `amr_navigation/` package is **hardlinked** (same inode) to `/home/nsl/IsaacSim-ros_workspaces/humble_ws/src/capstone/amr_navigation/`. Editing either path updates both — but `colcon build` is invoked from the `humble_ws` side.
+- Project root: `/home/nsl/Capston_workspace_one_amr/`
+- The `amr_navigation/` package is currently separate from the original ROS workspace. Update this local workspace and use relevant package paths in `pallet_rules.yaml`.
 - `lift_cmd_file`/`lift_state_file` paths in `pallet_rules.yaml` point at the IsaacSim-ros_workspaces copy explicitly.
 
 ## File ownership (where to look)
@@ -66,7 +66,7 @@ YAML changes do NOT require rebuild (params loaded at launch).
 **Run sequence (4 terminals):**
 1. Isaac Sim with ROS 2 bridge: `~/isaacsim/isaac-sim.sh --enable isaacsim.ros2.bridge`
 2. In Isaac Sim Script Editor: run `isaac_lift_bridge.py` (driver for `lift_joint`).
-3. Nav2 + RViz: `ros2 launch iw_hub_navigation multiple_robot_iw_hub_navigation.launch.py map:=/home/nsl/Capston_workspace/occupancy_map/maps/Map01.yaml use_rviz:=True`
+3. Nav2 + RViz: `ros2 launch iw_hub_navigation iw_hub_navigation_individual.launch.py map:=/home/nsl/Capston_workspace_one_amr/occupancy_map/maps/Map01.yaml use_rviz:=True`
 4. Planner: `ros2 launch amr_navigation amr_navigation.launch.py`
 
 **Restart cleanly when stale processes interfere:**
@@ -80,7 +80,7 @@ ros2 daemon stop && sleep 3 && ros2 daemon start
 
 - `iw_hub_ros_log`, `iw_hub_ros_01_log` (workspace root) — per-robot phase tracking, ~1 line/sec. **First place to look when an AMR is stuck.**
 - `/home/nsl/IsaacSim-ros_workspaces/result/result_log`, `latest_result.md`, `latest_result.json` — mission report.
-- Lift bridge IPC: `/home/nsl/IsaacSim-ros_workspaces/humble_ws/src/capstone/amr_navigation/config/lift_{cmd,state}.json`.
+- Lift bridge IPC: `/home/nsl/Capston_workspace_one_amr/amr_navigation/config/lift_{cmd,state}.json`.
 
 When the user says "AMR is stuck at X", grep the per-robot log for the most recent `Manual docking state: phase=...` and `state=...` lines, then read the corresponding `_<phase>_step` in `capstone_task_planner.py` for the transition gate.
 

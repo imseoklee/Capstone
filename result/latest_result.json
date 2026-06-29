@@ -1,20 +1,20 @@
 {
   "status": "running",
-  "updated_ros_time_sec": 1778205053.819,
+  "updated_ros_time_sec": 1779432110.48,
   "durations": {
-    "digging_time_sec": 262.097,
-    "relocate_time_sec": 103.0,
+    "digging_time_sec": null,
+    "relocate_time_sec": null,
     "total_time_sec": null,
-    "amr1_nav2_total_sec": 176.842,
-    "amr2_nav2_total_sec": 177.681
+    "amr1_nav2_total_sec": 0.0
   },
   "events": {
-    "amr1_move_start_time": 1778204485.038,
-    "amr1_first_pre_dock_arrival_time": 1778204661.822,
-    "amr1_digging_start_time": 1778204661.822,
-    "amr2_returned_pre_dock_with_target_time": 1778204923.919,
-    "amr1_move_to_relocation_start_time": 1778204950.819,
-    "amr1_relocation_placed_time": 1778205053.819,
+    "amr1_move_start_time": 1779432110.48,
+    "amr1_first_pre_dock_arrival_time": null,
+    "amr1_digging_start_time": null,
+    "amr1_target_returned_pre_dock_with_load_time": null,
+    "amr1_blocker_wait_arrival_time": null,
+    "amr1_move_to_relocation_start_time": null,
+    "amr1_relocation_placed_time": null,
     "amr1_home_arrival_time": null
   }
 }

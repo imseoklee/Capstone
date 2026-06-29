@@ -2,7 +2,7 @@ import omni
 from pxr import Usd, UsdGeom
 
 
-OUTPUT_PATH = "/home/nsl/Capston_workspace/occupancy_map/maps/Map01_prim_structure.txt"
+OUTPUT_PATH = "/home/nsl/Capston_workspace_one_amr/occupancy_map/maps/Map01_prim_structure.txt"
 KEYWORD = "PalletBin"
 EXTRA_TOP_LEVEL_PRIMS = ("/Root/PackingStation")
 TOP_LEVEL_PREFIX = "/Root/"

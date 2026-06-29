@@ -35,17 +35,15 @@ class PreDockProcessResult:
     pre_dock_yaw: float
 
 
-PRIM_STRUCTURE_FILE = "/home/nsl/Capston_workspace/occupancy_map/maps/Map01_prim_structure.txt"
-ROBOT_STRUCTURE_FILE = "/home/nsl/Capston_workspace/occupancy_map/maps/Map01_robot_structure.txt"
+PRIM_STRUCTURE_FILE = "/home/nsl/Capston_workspace_one_amr/occupancy_map/maps/Map01_prim_structure.txt"
+ROBOT_STRUCTURE_FILE = "/home/nsl/Capston_workspace_one_amr/occupancy_map/maps/Map01_robot_structure.txt"
 
 ROBOT_PRIM_PATHS = (
     "/iw_hub_ROS",
-    "/iw_hub_ROS_01",
 )
 
 NAV2_NAMESPACE_BY_ROBOT = {
     "iw_hub_ROS": "iw_hub_ros",
-    "iw_hub_ROS_01": "iw_hub_ros_01",
 }
 
 

@@ -12,7 +12,6 @@ except ImportError:  # pragma: no cover - only resolved inside Isaac Sim
 
 ROBOT_PRIM_BY_NAMESPACE = {
     "iw_hub_ros": "/iw_hub_ROS",
-    "iw_hub_ros_01": "/iw_hub_ROS_01",
 }
 
 HIGH_FRICTION_VALUE = 10000.0
@@ -20,19 +19,21 @@ PHYSICS_MATERIAL_PRIM_PATH = "/Root/Looks/CapstoneHighFrictionPhysics"
 PALLET_PRIM_PREFIX = "PalletBin_"
 LIFT_CONTACT_PRIM_PATHS = [
     "/iw_hub_ROS/lift",
-    "/iw_hub_ROS_01/lift",
 ]
 
-LIFT_CMD_PATH = "/home/nsl/IsaacSim-ros_workspaces/humble_ws/src/capstone/amr_navigation/config/lift_cmd.json"
-LIFT_STATE_PATH = "/home/nsl/IsaacSim-ros_workspaces/humble_ws/src/capstone/amr_navigation/config/lift_state.json"
-TARGET_VISUAL_CMD_PATH = "/home/nsl/IsaacSim-ros_workspaces/humble_ws/src/capstone/amr_navigation/config/target_visual.json"
-BRIDGE_LOG_PATH = "/home/nsl/Capston_workspace/isaac_lift_bridge_log"
+LIFT_CMD_PATH = "/home/nsl/Capston_workspace_one_amr/amr_navigation/config/lift_cmd.json"
+LIFT_STATE_PATH = "/home/nsl/Capston_workspace_one_amr/amr_navigation/config/lift_state.json"
+TARGET_VISUAL_CMD_PATH = "/home/nsl/Capston_workspace_one_amr/amr_navigation/config/target_visual.json"
+BRIDGE_LOG_PATH = "/home/nsl/Capston_workspace_one_amr/isaac_lift_bridge_log"
 LIFT_JOINT_NAME = "lift_joint"
 POLL_INTERVAL = 1
 LIFT_RAMP_DURATION_SEC = 0.5
 LIFT_DRIVE_MAX_FORCE = 200000.0
 LIFT_DRIVE_STIFFNESS = 440000.0
-LIFT_DRIVE_DAMPING = 24000.0
+LIFT_DRIVE_DAMPING = 15000.0
+LIFT_LOWER_DRIVE_MAX_FORCE = 320000.0
+LIFT_LOWER_DRIVE_STIFFNESS = 700000.0
+LIFT_LOWER_DRIVE_DAMPING = 5000.0
 
 
 def _emit_bridge_log(message: str) -> None:
@@ -58,6 +59,7 @@ class LiftBridgeRuntime:
         self._ramp_start_positions = {namespace: 0.0 for namespace in ROBOT_PRIM_BY_NAMESPACE}
         self._ramp_start_times = {namespace: 0.0 for namespace in ROBOT_PRIM_BY_NAMESPACE}
         self._last_logged_targets = {namespace: None for namespace in ROBOT_PRIM_BY_NAMESPACE}
+        self._drive_modes = {namespace: "raise" for namespace in ROBOT_PRIM_BY_NAMESPACE}
         self._highlighted_target_prim = None
         self._highlight_original_colors = {}
         self._highlight_original_material_targets = {}
@@ -195,15 +197,39 @@ class LiftBridgeRuntime:
             )
         )
         _emit_bridge_log(
+            "[INFO] Lift lower drive config: max_force=%.1f stiffness=%.1f damping=%.1f"
+            % (
+                LIFT_LOWER_DRIVE_MAX_FORCE,
+                LIFT_LOWER_DRIVE_STIFFNESS,
+                LIFT_LOWER_DRIVE_DAMPING,
+            )
+        )
+        _emit_bridge_log(
             f"[INFO] Requested high-friction physics material: static/dynamic friction={HIGH_FRICTION_VALUE:.1f}"
         )
         _emit_bridge_log(f"[INFO] Target visual bridge is watching {TARGET_VISUAL_CMD_PATH}")
 
-    def _configure_lift_drive(self, namespace: str) -> None:
+    def _configure_lift_drive(self, namespace: str, lowering: bool = False) -> None:
         art = self._articulations.get(namespace)
         dof_index = self._joint_indices.get(namespace)
         if self._dc is None or art is None or dof_index is None:
             return
+
+        max_force = (
+            float(LIFT_LOWER_DRIVE_MAX_FORCE)
+            if lowering
+            else float(LIFT_DRIVE_MAX_FORCE)
+        )
+        stiffness = (
+            float(LIFT_LOWER_DRIVE_STIFFNESS)
+            if lowering
+            else float(LIFT_DRIVE_STIFFNESS)
+        )
+        damping = (
+            float(LIFT_LOWER_DRIVE_DAMPING)
+            if lowering
+            else float(LIFT_DRIVE_DAMPING)
+        )
 
         get_props = getattr(self._dc, "get_articulation_dof_properties", None)
         set_props = getattr(self._dc, "set_articulation_dof_properties", None)
@@ -221,23 +247,25 @@ class LiftBridgeRuntime:
 
             field_names = getattr(getattr(props, "dtype", None), "names", None) or ()
             if "stiffness" in field_names:
-                props["stiffness"][dof_index] = float(LIFT_DRIVE_STIFFNESS)
+                props["stiffness"][dof_index] = stiffness
             if "damping" in field_names:
-                props["damping"][dof_index] = float(LIFT_DRIVE_DAMPING)
+                props["damping"][dof_index] = damping
             if "maxEffort" in field_names:
-                props["maxEffort"][dof_index] = float(LIFT_DRIVE_MAX_FORCE)
+                props["maxEffort"][dof_index] = max_force
             if "maxForce" in field_names:
-                props["maxForce"][dof_index] = float(LIFT_DRIVE_MAX_FORCE)
+                props["maxForce"][dof_index] = max_force
 
             set_props(art, props)
+            self._drive_modes[namespace] = "lower" if lowering else "raise"
             _emit_bridge_log(
-                "[INFO] Tuned %s lift drive: dof_index=%d max_force=%.1f stiffness=%.1f damping=%.1f"
+                "[INFO] Tuned %s lift drive (%s mode): dof_index=%d max_force=%.1f stiffness=%.1f damping=%.1f"
                 % (
                     namespace,
+                    "lower" if lowering else "raise",
                     dof_index,
-                    LIFT_DRIVE_MAX_FORCE,
-                    LIFT_DRIVE_STIFFNESS,
-                    LIFT_DRIVE_DAMPING,
+                    max_force,
+                    stiffness,
+                    damping,
                 )
             )
         except Exception as exc:  # noqa: BLE001
@@ -652,11 +680,17 @@ class LiftBridgeRuntime:
             art = self._articulations.get(namespace)
             if art:
                 self._dc.wake_up_articulation(art)
-            self._dc.set_dof_position_target(dof_handle, target)
             try:
                 current = float(self._dc.get_dof_position(dof_handle))
             except Exception:
                 current = 0.0
+
+            lowering_mode = target < (current - 1e-4)
+            desired_mode = "lower" if lowering_mode else "raise"
+            if self._drive_modes.get(namespace) != desired_mode:
+                self._configure_lift_drive(namespace, lowering=lowering_mode)
+
+            self._dc.set_dof_position_target(dof_handle, target)
 
             if abs(current - target) > 1e-4:
                 try:

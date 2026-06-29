@@ -4,6 +4,9 @@ import os
 
 
 def generate_launch_description() -> LaunchDescription:
+    config_path = os.path.normpath(
+        os.path.join(os.path.dirname(__file__), "..", "config", "pallet_rules.yaml")
+    )
     return LaunchDescription(
         [
             Node(
@@ -11,28 +14,14 @@ def generate_launch_description() -> LaunchDescription:
                 executable="initial_pose_publisher",
                 name="initial_pose_publisher",
                 output="screen",
-                parameters=[
-                    os.path.join(
-                        "/home/nsl/Capston_workspace",
-                        "amr_navigation",
-                        "config",
-                        "pallet_rules.yaml",
-                    )
-                ],
+                parameters=[config_path],
             ),
             Node(
                 package="amr_navigation",
                 executable="capstone_task_planner",
                 name="capstone_task_planner",
                 output="screen",
-                parameters=[
-                    os.path.join(
-                        "/home/nsl/Capston_workspace",
-                        "amr_navigation",
-                        "config",
-                        "pallet_rules.yaml",
-                    )
-                ],
+                parameters=[config_path],
             )
         ]
     )

@@ -12,11 +12,11 @@
       - "PalletBin_H_02"
     obstacle_suffix: "01"
     target_suffix: "02"
-    target_pallet: "PalletBin_H_02"
-    prim_structure_file: "/home/nsl/Capston_workspace/occupancy_map/maps/Map01_prim_structure.txt"
-    robot_structure_file: "/home/nsl/Capston_workspace/occupancy_map/maps/Map01_robot_structure.txt"
-    pre_dock_distance: 2.0
-    pre_dock_position_handoff_tolerance: 0.1
+    target_pallet: "PalletBin_B_02"
+    prim_structure_file: "/home/nsl/Capston_workspace_one_amr/occupancy_map/maps/Map01_prim_structure.txt"
+    robot_structure_file: "/home/nsl/Capston_workspace_one_amr/occupancy_map/maps/Map01_robot_structure.txt"
+    pre_dock_distance: 2.5
+    pre_dock_position_handoff_tolerance: 0.2
     amr2_pre_dock_position_handoff_tolerance: 0.20
     axis_tolerance: 0.1
     dock_distance: 1.7
@@ -32,6 +32,12 @@
     stay_align_min_angular_speed: 0.6
     loaded_stay_align_rotation_speed_scale: 0.35
     loaded_stay_align_min_angular_speed: 0.50
+    target_wait_align_heading_gain: 2.8
+    target_wait_align_max_angular_speed: 3.0
+    target_wait_align_brake_tolerance: 0.08
+    target_wait_align_min_angular_speed: 0.6
+    loaded_target_wait_align_rotation_speed_scale: 0.5
+    loaded_target_wait_align_min_angular_speed: 1.50
     dock_unloaded_align_heading_gain: 3.0
     dock_unloaded_align_max_angular_speed: 3.0
     dock_align_timeout_sec: 2.0
@@ -39,11 +45,11 @@
     loaded_dock_start_settle_sec: 1.0
     pre_turn_forward_distance: 1.0
     pre_turn_forward_speed: 0.18
-    pre_turn_heading_stop_tolerance: 0.10
+    pre_turn_heading_stop_tolerance: 0.1396263402   # 8°: 이 안에 들어오면 정지 + dock 진입
     pre_turn_heading_gain: 3.0
     pre_turn_max_angular_speed: 1.1
     pre_turn_brake_tolerance: 0.06
-    pre_turn_min_angular_speed: 0.3
+    pre_turn_min_angular_speed: 0.0     # was 0.3 - 1단계 감속 plateau 제거 (brake 자연 감속)
     loaded_pre_turn_rotation_speed_scale: 0.9545454545
     loaded_pre_turn_min_angular_speed: 0.45
     angular_brake_start_tolerance: 0.3490658503988659
@@ -52,14 +58,57 @@
     angular_brake_final_tolerance: 0.17453292519943295
     angular_brake_final_exponent: 3.0
     angular_brake_final_min_speed: 0.08
+    # 제자리 회전 정지마찰 깨기 (pre_turn_forward / lift_align / stay_align 공통)
+    # 초기 0.7 rad/s에서 1초간 2.0 rad/s까지 ramp 상승.
+    # yaw 변화가 yaw_delta_threshold(0.01 rad) 이상이면 movement 인식, brake 단계로 진입.
+    # 움직임 인식 후에도 stall_window_sec(0.5초) 동안 yaw 변화가 임계값 미만이면 ramp 처음부터 재실행.
+    in_place_breakaway_start_angular_speed: 0.7
+    in_place_breakaway_static_max_angular_speed: 2.0
+    in_place_breakaway_moving_floor: 0.45
+    in_place_breakaway_ramp_sec: 1.0
+    in_place_breakaway_yaw_delta_threshold: 0.01
+    in_place_breakaway_stall_window_sec: 0.5
+    # 첫 boost 가 끝난 이후 pre_turn_forward 는 헬퍼를 우회하고 이 cruise 속도로 고정 회전.
+    # Capstone_workspace 와 동일: boost 종료 후 일정 속도 cruise (감속 단계 없음).
+    # unloaded 0.6 rad/s, loaded 0.5 rad/s. stop_tolerance(8°) 도달 시 즉시 정지.
+    in_place_breakaway_post_breakthrough_ceiling_unloaded: 0.6
+    in_place_breakaway_post_breakthrough_ceiling_loaded: 0.5
+    # |yaw_error| 가 이 값 이상이면 moving_floor 풀로 적용, 미만이면 비례 감소.
+    # 목표 통과 후 brake가 풀로 작동해서 진동 방지.
+    in_place_breakaway_moving_floor_scale_window: 0.30
+    # lift_align 전용 boost ceiling (다른 phase는 in_place_breakaway_static_max=2.0 유지).
+    in_place_breakaway_lift_align_static_max_angular_speed: 1.2
+    # one_amr drop 시나리오: Capstone_workspace RELOCATING 패턴.
+    # reverse 로 wait_pose 도착 후 forward dock(선형 + heading 보정)으로 yaw 미세조정.
+    # 적재 마찰로 in-place 회전 못 하는 문제 회피. 전진 거리만큼 drop 위치 이동.
+    wait_pose_align_forward_distance: 0.4
+    wait_pose_align_forward_speed: 0.12
+    wait_pose_align_heading_gain: 1.4
+    wait_pose_align_max_angular_speed: 0.45
+    # stay_reverse 의 -1.2 m/s 운동량 흡수용 정지 시간. 이 동안은 cmd_vel(0,0).
+    # 끝난 시점부터 forward 거리 측정 시작.
+    wait_pose_align_initial_stop_sec: 1.0
+    # blocker re-pickup destination offset (drop pose 기준 +target_heading 방향).
+    # AMR base_link 가 lift_joint 보다 앞쪽으로 쏠려있어 drop 위치 그대로 가면
+    # lift 가 pallet 보다 뒤쪽에 위치 → +0.5 m 더 이동해서 lift 를 pallet 중앙에 정렬.
+    blocker_repickup_forward_offset: 0.5
+    # target pallet 의 두 번째 dig (pre_dock → 원래 target 위치) 시 forward 추가 거리.
+    # 같은 이유 (AMR base_link 의 forward shift) 로 dock_forward 끝점에서 0.5 m 더 이동.
+    target_dig_extra_forward_distance: 0.5
     dock_cross_track_heading_limit: 0.3
     dock_on_move_heading_gain: 0.9
     dock_on_move_max_angular_speed: 0.55
+    target_wait_reverse_heading_gain: 1.6
+    target_wait_reverse_max_angular_speed: 0.9
+    target_wait_reverse_cross_slowdown_start: 0.05
+    target_wait_reverse_cross_slowdown_full: 0.25
+    target_wait_reverse_cross_min_speed: 0.12
     dock_axis_follow_heading_limit: 0.06981317007977318
     dock_axis_follow_heading_gain: 0.45
     dock_axis_follow_max_angular_speed: 0.22
     dock_near_heading_gain: 0.55
     dock_near_max_angular_speed: 0.22
+    second_dig_dock_max_angular_speed: 0.22
     dock_near_cross_track_heading_limit: 0.15
     dock_min_linear_ratio: 0.4
     dock_creep_distance: 0.7
@@ -83,9 +132,10 @@
     lift_align_heading_gain: 2.4
     lift_align_heading_gain_max: 4.2
     lift_align_heading_gain_ramp_error: 0.18
-    lift_align_max_angular_speed: 0.5
-    lift_align_min_angular_speed: 0.9
-    lift_align_loaded_min_angular_speed: 0.4
+    lift_align_max_angular_speed: 0.4              # unloaded (lift_up 직전): final 0.4 rad/s
+    lift_align_loaded_max_angular_speed: 0.5       # loaded (lift_down 직전): final 0.5 rad/s
+    lift_align_min_angular_speed: 0.15             # was 0.9 (brake가 자연 감속하도록 낮춤)
+    lift_align_loaded_min_angular_speed: 0.20      # was 0.4
     lift_settle_sec: 0.5
     lift_precheck_position_tolerance: 0.01
     lift_precheck_yaw_tolerance: 0.02
@@ -102,7 +152,7 @@
     manual_terminal_final_speed: 0.04
     amr2_packing_backoff_distance: 1.0
     pre_dock_wait_radius: 0.7
-    amr1_retreat_distance: 2.0
+    amr1_retreat_distance: 2.5
     amr1_clear_distance_for_amr2: 1.0
     amr2_clear_distance_for_amr1_replace: 1.0
     amr2_packing_nav_min_travel_for_amr1_replace: 0.5
@@ -130,18 +180,18 @@
     loaded_rotation_speed_scale: 0.3
     lift_joint_name: "lift_joint"
     lift_target_position: 0.04
-    lift_cmd_file: "/home/nsl/IsaacSim-ros_workspaces/humble_ws/src/capstone/amr_navigation/config/lift_cmd.json"
-    lift_state_file: "/home/nsl/IsaacSim-ros_workspaces/humble_ws/src/capstone/amr_navigation/config/lift_state.json"
+    lift_cmd_file: "/home/nsl/Capston_workspace_one_amr/amr_navigation/config/lift_cmd.json"
+    lift_state_file: "/home/nsl/Capston_workspace_one_amr/amr_navigation/config/lift_state.json"
     lift_state_tolerance: 0.02
     lift_completion_tolerance: 0.001
-    lift_lower_completion_tolerance: 0.02
-    lift_verify_timeout_sec: 5.0
+    lift_lower_completion_tolerance: 0.01
+    lift_verify_timeout_sec: 8.0
     lift_timeout_reverse_min_position: 0.005
     lift_publish_count: 10
     lift_publish_period_sec: 0.1
     lift_trigger_topic_suffix: "lift_cmd"
-    robot_log_dir: "/home/nsl/Capston_workspace"
-    result_dir: "/home/nsl/Capston_workspace/result"
+    robot_log_dir: "/home/nsl/Capston_workspace_one_amr"
+    result_dir: "/home/nsl/Capston_workspace_one_amr/result"
     goal_frame_id: "map"
     map_offset_x: 0.0
     map_offset_y: 0.0
