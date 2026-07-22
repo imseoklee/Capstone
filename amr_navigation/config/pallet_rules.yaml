@@ -1,0 +1,301 @@
+/**:
+  ros__parameters:
+    obstacle_pallets:
+      - "PalletBin_A_01"
+      - "PalletBin_B_01"
+      - "PalletBin_I_01"
+      - "PalletBin_H_01"
+    target_pallets:
+      - "PalletBin_B_02"
+    obstacle_suffix: "01"
+    target_suffix: "02"
+    target_pallet: "PalletBin_B_02"
+    # File/dir paths are injected at launch by amr_navigation.launch.py, computed
+    # from $CAPSTONE_ROOT (default ~/Capstone-Capston_Workspace_One_AMR) and
+    # $CAPSTONE_LIFT_DIR. Set those env vars instead of hardcoding a per-machine
+    # path here.
+    # prim_structure_file:  <injected: $CAPSTONE_ROOT/occupancy_map/maps/Map01_prim_structure.txt>
+    # robot_structure_file: <injected: $CAPSTONE_ROOT/occupancy_map/maps/Map01_robot_structure.txt>
+    pre_dock_distance: 2.5
+    pre_dock_position_handoff_tolerance: 0.1
+    amr2_pre_dock_position_handoff_tolerance: 0.20
+    axis_tolerance: 0.1
+    dock_distance: 1.7
+    dock_speed: 0.8              # 수동(비-Nav2) 전진 접근 최대속도 (1.0 → 0.8 하향)
+    dock_ramp_duration_sec: 2.5
+    dock_heading_gain: 2.2
+    dock_heading_stop_tolerance: 0.12
+    dock_initial_heading_skip_tolerance: 0.24434609527920614
+    stay_align_stop_tolerance: 0.17453292519943295
+    stay_align_heading_gain: 2.8
+    stay_align_max_angular_speed: 1.1
+    # 블로커 재픽업(옵션 A) 전용 저속: pre_dock 180° 회전 = 1 rad/s, 팔레트 밑으로의
+    # 후진 삽입 = 0.5 m/s (정밀 진입). 드롭/기타 stay_align·stay_reverse 는 영향 없음.
+    repickup_align_max_angular_speed: 1.0
+    repickup_reverse_speed: 0.5
+    # 재픽업 중간 정렬점: 드롭(재획득) 위치 1.0 m 전에 멈춰 flip-aware(0/180) yaw 재정렬 후
+    # 접근 재개. 바퀴가 팔레트에 닿는 것을 방지. target(직진)/blocker(후진) 모두 적용.
+    # 정지 기준은 '드롭 위치'(offset 적용 전)라 forward_offset 과 무관하게 항상 드롭 1 m 전.
+    repickup_mid_align_distance: 1.0
+    repickup_mid_align_yaw_tolerance: 0.02
+    repickup_mid_align_settle_sec: 0.3
+    # 타겟 재픽업 직진 접근 속도 상한(m/s).
+    target_repickup_approach_speed: 0.5
+    # 타겟 재픽업 정렬 완료 후, 0.5 m/s 직진 접근 전에 yaw 가 멈춰 있어야 하는 정지 대기(초).
+    # 회전 직후 잔여 각속도로 비스듬히 진입해 팔레트 다리에 부딪히는 것을 방지.
+    target_wait_pickup_settle_sec: 1.0
+    stay_align_brake_tolerance: 0.08
+    # heading 정렬 완료 후 후진 전, 제자리 완전 정지 유지 시간(초). 회전 잔여 각속도를
+    # 이 동안 0 명령으로 소거 → 각속도를 안은 채 비스듬히 후진하는 것을 방지.
+    stay_align_settle_sec: 0.5
+    # 재픽업(allow_lift_flip) pre_dock 정렬: flip-aware 축(0/180) 기준 이 오차 이내까지 수렴 후에만
+    # 완전정지→후진. 넘어가면 재정렬. 0.017453293 rad = 1°. (최초 후퇴/적재는 stay_align_stop_tolerance)
+    stay_align_final_yaw_tolerance: 0.017453293
+    stay_align_min_angular_speed: 0.6
+    loaded_stay_align_rotation_speed_scale: 0.35
+    loaded_stay_align_min_angular_speed: 0.50
+    target_wait_align_heading_gain: 2.8
+    target_wait_align_max_angular_speed: 1.1
+    target_wait_align_brake_tolerance: 0.08
+    target_wait_align_min_angular_speed: 0.6
+    loaded_target_wait_align_rotation_speed_scale: 0.5
+    loaded_target_wait_align_min_angular_speed: 1.50
+    dock_unloaded_align_heading_gain: 3.0
+    dock_unloaded_align_max_angular_speed: 3.0
+    dock_align_timeout_sec: 2.0
+    dock_start_settle_sec: 0.5
+    loaded_dock_start_settle_sec: 1.0
+    # start_settle: dock 진입 전 pose 안정(yaw/x/y) 검증 방식 (v4_2). 세 축 모두
+    # threshold 안에 머물러야 duration 만큼 카운트, 하나라도 벗어나면 타이머 리셋.
+    start_settle_pose_stable_duration_sec: 1.0
+    start_settle_xy_stable_threshold: 0.005
+    start_settle_yaw_stable_threshold: 0.005
+    pre_turn_forward_distance: 1.0
+    pre_turn_forward_speed: 0.18
+    pre_turn_heading_stop_tolerance: 0.0872664626   # 5°: 이 안에 들어오면 정지 + dock 진입 (v4_2)
+    pre_turn_heading_gain: 3.0
+    pre_turn_max_angular_speed: 1.1
+    pre_turn_brake_tolerance: 0.06
+    pre_turn_min_angular_speed: 0.0     # was 0.3 - 1단계 감속 plateau 제거 (brake 자연 감속)
+    loaded_pre_turn_rotation_speed_scale: 0.9545454545
+    loaded_pre_turn_min_angular_speed: 0.45
+    angular_brake_start_tolerance: 0.3490658503988659
+    angular_brake_exponent: 2.0
+    angular_brake_min_speed: 0.10
+    angular_brake_final_tolerance: 0.17453292519943295
+    angular_brake_final_exponent: 3.0
+    angular_brake_final_min_speed: 0.08
+    # 제자리 회전 정지마찰 깨기 (pre_turn_forward / lift_align / stay_align 공통)
+    # 초기 0.7 rad/s에서 1초간 2.0 rad/s까지 ramp 상승.
+    # yaw 변화가 yaw_delta_threshold(0.01 rad) 이상이면 movement 인식, brake 단계로 진입.
+    # 움직임 인식 후에도 stall_window_sec(0.5초) 동안 yaw 변화가 임계값 미만이면 ramp 처음부터 재실행.
+    in_place_breakaway_start_angular_speed: 0.7
+    in_place_breakaway_static_max_angular_speed: 2.0
+    in_place_breakaway_moving_floor: 0.45
+    in_place_breakaway_ramp_sec: 1.0
+    # lift_align 전용: 정지마찰을 더 천천히 깨서 overshoot 방지 (v4_2, 다른 phase는 1.0s).
+    in_place_breakaway_lift_align_ramp_sec: 6.0
+    in_place_breakaway_yaw_delta_threshold: 0.01
+    in_place_breakaway_stall_window_sec: 0.5
+    # 첫 boost 가 끝난 이후 pre_turn_forward 는 헬퍼를 우회하고 이 cruise 속도로 고정 회전.
+    # Capstone_workspace 와 동일: boost 종료 후 일정 속도 cruise (감속 단계 없음).
+    # unloaded 0.5 rad/s, loaded 0.5 rad/s. stop_tolerance(5°) 도달 시 즉시 정지 (v4_2).
+    in_place_breakaway_post_breakthrough_ceiling_unloaded: 0.5
+    in_place_breakaway_post_breakthrough_ceiling_loaded: 0.5
+    # |yaw_error| 가 이 값 이상이면 moving_floor 풀로 적용, 미만이면 비례 감소.
+    # 목표 통과 후 brake가 풀로 작동해서 진동 방지.
+    in_place_breakaway_moving_floor_scale_window: 0.30
+    # lift_align 전용 boost ceiling (다른 phase는 in_place_breakaway_static_max=2.0 유지).
+    in_place_breakaway_lift_align_static_max_angular_speed: 1.2
+    # one_amr drop 시나리오: Capstone_workspace RELOCATING 패턴.
+    # reverse 로 wait_pose 도착 후 forward dock(선형 + heading 보정)으로 yaw 미세조정.
+    # 적재 마찰로 in-place 회전 못 하는 문제 회피. 전진 거리만큼 drop 위치 이동.
+    wait_pose_align_forward_distance: 0.4
+    wait_pose_align_forward_speed: 0.12
+    wait_pose_align_heading_gain: 1.4
+    wait_pose_align_max_angular_speed: 0.45
+    # stay_reverse 의 -1.2 m/s 운동량 흡수용 정지 시간. 이 동안은 cmd_vel(0,0).
+    # 끝난 시점부터 forward 거리 측정 시작.
+    wait_pose_align_initial_stop_sec: 1.0
+    # blocker re-pickup(Option A, 후진 삽입): 후진 목적지를 드롭 지점에서 후진방향으로
+    # 이만큼 더 깊이. 0 이면 드롭했던 정확한 base_link pose 로 복귀(정확복귀 = 포크가 팔레트를
+    # 물었던 그 자리). 0.15 — 드롭 위치보다 0.15 m 더 깊이 삽입 후 lift.
+    blocker_repickup_forward_offset: 0.0
+    # target re-pickup destination offset (drop pose 기준 +target_heading 방향).
+    # blocker_repickup_forward_offset 과 대칭 — 타겟 재픽업 시 lift 를 pallet 중앙에 정렬.
+    target_repickup_forward_offset: 0.6
+    # target pallet 의 두 번째 dig (pre_dock → 원래 target 위치) 시 forward 추가 거리.
+    # v4_2 에는 이 파라미터가 없고 target dock 을 pallet + dock_entry_offset(0.2) 에서
+    # 멈춘다. One_AMR 의 1차 blocker dig 도 +0.2 로 정상 픽업되므로 +0.5 는 과진입
+    # (overshoot)이었음 → v4_2 거동에 맞춰 0.0 으로 둠. (재진입이 부족하면 소폭 ↑)
+    target_dig_extra_forward_distance: 0.25
+    dock_cross_track_heading_limit: 0.5235987756   # 30° (v4_2)
+    dock_on_move_heading_gain: 0.9
+    dock_on_move_max_angular_speed: 0.3490658504   # 20°/s (v4_2)
+    # early-dock alignment (v4_2): blocker 에서 멀고 axis_error 가 큰 동안 전진속도/heading 제한.
+    dock_start_alignment_heading_limit: 0.2617993878   # 15°
+    dock_start_alignment_speed_ratio: 0.7
+    target_wait_reverse_heading_gain: 1.6
+    target_wait_reverse_max_angular_speed: 0.9
+    target_wait_reverse_cross_slowdown_start: 0.05
+    target_wait_reverse_cross_slowdown_full: 0.25
+    target_wait_reverse_cross_min_speed: 0.12
+    dock_axis_follow_heading_limit: 0.06981317007977318
+    dock_axis_follow_heading_gain: 0.45
+    dock_axis_follow_max_angular_speed: 0.22
+    dock_near_heading_gain: 0.55
+    dock_near_max_angular_speed: 0.26          # 0.22 → 0.26 (예측 항이 진동 억제, 근접 보정 살짝 강화)
+    second_dig_dock_max_angular_speed: 0.22
+    dock_near_cross_track_heading_limit: 0.18  # 0.15(8.6°) → 0.18(10.3°): creep 드리프트 억제
+    dock_min_linear_ratio: 0.4
+    dock_creep_distance: 0.7
+    dock_creep_speed: 0.15
+    dock_heading_drive_tolerance: 0.45
+    dock_heading_correction_tolerance: 0.12
+    dock_cross_track_gain: 1.0
+    dock_cross_track_heading_gain: 3.0
+    # 횡보정 예측(lead) 시간[s]. 현재 전진속도·정렬오차로 lookahead 후 cross 를 추정 →
+    # 이미 정렬선으로 수렴 중이면 보정을 미리 줄여 진동(hunting) 없이 수렴. 0 = 기존 순수 P.
+    dock_cross_track_lookahead_sec: 0.4
+    dock_cross_track_tolerance: 0.05
+    dock_cross_track_stop_tolerance: 0.02
+    dock_line_acquire_distance: 0.3
+    dock_axis_lock_distance: 0.05
+    dock_max_overshoot: 0.1
+    dock_max_angular_speed: 2.2
+    dock_entry_offset: 0.2
+    blocker_reach_tolerance: 0.10
+    pre_lift_stop_duration_sec: 1.0
+    lift_align_tolerance: 0.0436332313
+    # 완료 게이트: 이 값 이내로 정렬되면 settle 로 넘어간다. 사용자 요구 "리프트 시 yaw 오차 1° 이하"
+    # 를 만족시키려면 lift_align 이 settle 게이트(1°)보다 촘촘히 끝나야 핑퐁이 없다 → 0.0140(≈0.8°).
+    # (AMCL 노이즈용 0.2° 마진: lift_align 종료 0.8° < settle 허용 1.0°.)
+    lift_align_completion_tolerance: 0.0139626340
+    # settle 단계 절대 yaw 재검증 허용치(≈1.0°). 사용자 요구: "yaw 오차가 1° 아래일 때만 리프트".
+    # 반드시 completion_tolerance(0.8°) 보다 커야 lift_align 이 재보정할 밴드(0.8°~1.0°)가 생겨
+    # phase 간 데드락(핑퐁)을 막는다. settle_sec 내내 target 대비 이 값 이내를 유지해야 리프트.
+    lift_align_settle_yaw_tolerance: 0.0174532925
+    # 파레트는 포크가 앞/뒤 양방향 삽입이 되므로, 재픽업 시 드롭 당시와 180° 반대로
+    # 진입해도 유효하다. true 면 lift_align/settle 이 target_heading 을 현재 yaw 에 가까운
+    # 축(±π)으로 스냅해서, 180° 제자리 회전(→ 파레트 바퀴 충돌) 없이 그대로 리프트한다.
+    # 재픽업 시나리오(blocker/target wait pickup)에만 코드 플래그로 켜지며 초기 디깅에는 영향 없음.
+    lift_align_allow_flip: true
+    lift_align_deadband: 0.03
+    lift_align_heading_gain: 2.4
+    lift_align_heading_gain_max: 4.2
+    lift_align_heading_gain_ramp_error: 0.18
+    # 종단 오버슈트(limit cycle) 저감: 접근 관성을 줄이려 max 하향, 목표 근처에서 더
+    # 천천히 멈추도록 min floor 대폭 하향. min 이 너무 높으면 2° 창 안에서 못 멈추고
+    # 지나쳐 진동한다. (완료 허용치를 2°로 조이면서 floor 를 함께 낮춰야 안착함)
+    lift_align_max_angular_speed: 0.30             # unloaded (lift_up 직전): 0.4 → 0.30
+    lift_align_loaded_max_angular_speed: 0.35      # loaded (lift_down 직전): 0.5 → 0.35
+    lift_align_min_angular_speed: 0.10             # unloaded floor: 0.15 → 0.10 (오버슈트 저감)
+    lift_align_loaded_min_angular_speed: 0.12      # loaded floor: 0.20 → 0.12
+    # lift_align 제자리 정렬을 이 일정 각속도로 구동 (돌파 부스트/브레이크/floor 우회).
+    # 20°/6초 = 0.349066 rad / 6 s ≈ 0.0582 rad/s (≈3.33°/s). 적재·무적재 동일.
+    # 주의: 정지마찰 돌파 임계값 이하이므로 로봇이 안 돌면 이 값을 올려야 함.
+    lift_align_rotation_speed: 0.0582
+    lift_settle_sec: 0.5
+    lift_precheck_position_tolerance: 0.01
+    lift_precheck_yaw_tolerance: 0.02
+    # 리프트 직전 "yaw 2초 안정" 게이트: 매 틱 yaw 변화가 rate_tolerance 이내인 상태가
+    # confirm_sec 연속 유지돼야 리프트(잔여 회전 중 리프트 방지). yaw만 확인(위치 미사용).
+    lift_stillness_confirm_sec: 2.0
+    lift_stillness_yaw_rate_tolerance: 0.005
+    reverse_arrive_tolerance: 0.08
+    reverse_speed: 0.8           # 수동(비-Nav2) 후진 이송 최대속도 (1.0 → 0.8 하향)
+    # 직선 후진 stall 복구 부스트: 이동 명령 중인데 window(2s) 동안 progress_threshold
+    # 미만으로만 움직이면 속도 상한을 풀어 boost_scale(2배)로 밀어 드래그/정지마찰 돌파.
+    # 이동 재개(threshold 이상 진전) 시 정상 상한(reverse_speed=0.8)으로 복귀.
+    # 주의: 이 stall 부스트(boost_scale=2.0)는 정지마찰 돌파용으로 일시적으로 상한을
+    # 넘겨(최대 0.8*2=1.6) 민다. 정상 순항 최대속도는 0.8 이고, 부스트는 예외 케이스.
+    linear_stall_window_sec: 2.0
+    linear_stall_progress_threshold: 0.05
+    linear_stall_boost_scale: 2.0
+    reverse_ramp_duration_sec: 1.0
+    reverse_ramp_start_speed: 0.12
+    reverse_brake_distance: 0.7
+    reverse_brake_exponent: 1.7
+    reverse_creep_speed: 0.12
+    manual_terminal_brake_distance: 0.6
+    manual_terminal_creep_speed: 0.18
+    manual_terminal_final_brake_distance: 0.18
+    manual_terminal_final_speed: 0.04
+    amr2_packing_backoff_distance: 1.0
+    pre_dock_wait_radius: 0.7
+    amr1_retreat_distance: 2.5
+    amr1_clear_distance_for_amr2: 1.0
+    amr2_clear_distance_for_amr1_replace: 1.0
+    amr2_packing_nav_min_travel_for_amr1_replace: 0.5
+    amr1_replace_safety_stop_distance: 1.3
+    amr1_replace_safety_resume_distance: 1.7
+    amr2_start_delay_sec: 20.0
+    amr2_wait_distance_before_pre_dock: 2.0
+    amr2_wait_trigger_distance: 3.0
+    amr2_wait_precancel_margin: 0.5
+    amr2_wait_manual_approach_speed: 0.08
+    amr2_wait_manual_approach_heading_gain: 1.2
+    amr2_wait_manual_approach_max_angular_speed: 0.35
+    amr2_wait_manual_approach_heading_tolerance: 0.45
+    stay_zone_arrive_tolerance: 0.05
+    stay_reverse_brake_distance: 0.6
+    stay_reverse_creep_speed: 0.12
+    # 임시배치(2.2m) 후진 이동 2단계 감속 상한 (flat-cap 대체).
+    # >1.0m 전속 → ≤1.0m 0.3 상한 → ≤0.5m 0.2 상한. 멀리서부터 단계 감속해
+    # 한 번에 정확히 멈추도록(오버슈트/재이동 방지). 장애물 stay·타겟 wait·one_amr 공통.
+    stay_reverse_brake_stage1_distance: 1.0
+    stay_reverse_brake_stage1_speed: 0.3
+    stay_reverse_brake_stage2_distance: 0.5
+    stay_reverse_brake_stage2_speed: 0.2
+    packing_station_prim: "/Root/PackingStation"
+    packing_station_x: -9.056734933448762
+    packing_station_y: -11.017332251450735
+    packing_station_yaw: 0.0
+    packing_align_tolerance: 0.12
+    packing_align_heading_gain: 1.6
+    packing_align_max_angular_speed: 0.35
+    loaded_motion_scale: 1.0
+    loaded_rotation_speed_scale: 0.3
+    lift_joint_name: "lift_joint"
+    lift_target_position: 0.04
+    # lift_cmd_file / lift_state_file: injected at launch from $CAPSTONE_LIFT_DIR
+    lift_state_tolerance: 0.02
+    # 리프트 브리지가 조인트를 목표로 '순간이동'시키던 로직을 제거하고 순수 드라이브
+    # (stiffness/damping) 제어로 바꾼 뒤로는, 팔레트 하중을 받은 PD 드라이브가 목표에서
+    # 미세한 정상상태 오차(≈하중/stiffness)만큼 못 미친 채 정지한다. 0.001 로는 이 오차
+    # 때문에 lift-up 완료가 안 잡혀 매번 timeout 경로로 빠지므로, 오차를 흡수하도록 0.008
+    # 로 완화(= current >= 0.032 이면 완료). 램프는 그대로 0.04 까지 계속 올라간다.
+    lift_completion_tolerance: 0.008
+    # 0.02 는 0.04 리프트 범위의 절반이라, 포크가 아직 절반(0.019) 올라온 상태에서
+    # "lowered" 로 판정하고 로봇이 먼저 움직여 팔레트를 살짝 끌 수 있었다. 0.005 로
+    # 조여 포크가 거의 완전히 내려온 뒤에 다음 동작으로 넘어가게 한다.
+    lift_lower_completion_tolerance: 0.005
+    # 내려놓기 이중 게이트: 완전히 내려온(<= lower_completion_threshold) 뒤 lift 가
+    # lift_lower_settle_still_sec 동안 '움직임 없이'(연속 샘플 변화 < epsilon) 유지돼야
+    # 다음 동작으로 넘어간다. 포크가 아직 내려오는 중에 로봇이 움직여 팔레트를 끄는 것 방지.
+    lift_lower_settle_still_sec: 1.0
+    lift_lower_settle_still_epsilon: 0.001
+    # 순간이동 제거 + 드라이브-only + 하강 전 dwell 0.5s + 2-구간 하강(접촉 8.0s +
+    # 분리 1.0s) = 9.5s sim(저FPS 에선 real 로 3배 ~28s) + PD 정착 지연 + 1.0s 정지 대기.
+    # 이 실측 하강 시간보다 timeout 이 짧으면, 포크가 다 내려오기 전에 timeout 경로로
+    # 빠져 팔레트를 실은/끌린 채 후진해 튕김·틀어짐이 난다. 따라서 넉넉히 35.0s 로 둬
+    # 정상(fully_down + 정지) 완료 게이트로만 다음 동작에 넘어가게 한다. (timeout 은
+    # 브리지가 아예 죽었을 때만 발동하는 failsafe.)
+    lift_verify_timeout_sec: 35.0
+    lift_timeout_reverse_min_position: 0.005
+    lift_publish_count: 10
+    lift_publish_period_sec: 0.1
+    lift_trigger_topic_suffix: "lift_cmd"
+    # robot_log_dir / result_dir: injected at launch from $CAPSTONE_ROOT
+    goal_frame_id: "map"
+    map_offset_x: 0.0
+    map_offset_y: 0.0
+    default_yaw: 3.141592653589793
+    iw_hub_ros_yaw: 3.141592653589793
+    iw_hub_ros_01_yaw: 3.141592653589793
+    publish_delay_sec: 6.0
+    repeat_count: 5
+    repeat_period_sec: 0.5
+    subscriber_wait_timeout_sec: 10.0
+    amcl_ready_min_messages: 1
+    amcl_ready_settle_sec: 3.0

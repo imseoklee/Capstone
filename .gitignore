@@ -1,0 +1,44 @@
+# === ROS 2 / colcon build artifacts ===
+build/
+install/
+log/
+colcon_ws/build/
+colcon_ws/install/
+colcon_ws/log/
+
+# === Python ===
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# === Runtime per-robot / bridge logs (generated at run time) ===
+*_log
+isaac_lift_bridge_log
+iw_hub_ros_log
+iw_hub_ros_01_log
+collider_inventory.log
+
+# === Lift / reset / visual IPC json (generated at run time) ===
+amr_navigation/config/lift_cmd*.json
+amr_navigation/config/lift_state.json
+amr_navigation/config/target_visual*.json
+amr_navigation/config/pallet_delete.json
+amr_navigation/config/reset_cmd.json
+amr_navigation/config/reset_state.json
+amr_navigation/config/order_status.json
+
+# === Experiment result outputs (generated) ===
+result/result_log
+result/**/trial_*.json
+result/**/latest_result.*
+result/summary.json
+
+# === Editor / OS cruft ===
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# === USD timestamped backups (local only) ===
+*.usd.bak_*
+*.bak_*
