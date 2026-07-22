@@ -4,13 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this project is
 
-Capstone scenario where two AMRs cooperate in Isaac Sim + ROS 2 Humble + Nav2 to "dig" target pallets out of warehouse rows and deliver them to a PackingStation. For any pallet line `<L>`, `PalletBin_<L>_01` is the blocker (in front), `PalletBin_<L>_02` is the target. AMR1 extracts the blocker → holds at stay_zone → AMR2 retrieves the target → AMR1 places the blocker into the former target slot. This is **version 4**: it processes a *queue* of orders (`target_pallets` list), not just one, and delivers each target to the PackingStation. The goal is one standardized, line-agnostic algorithm that works for any pallet line.
+Capstone scenario where two AMRs cooperate in Isaac Sim + ROS 2 Jazzy + Nav2 to "dig" target pallets out of warehouse rows and deliver them to a PackingStation. For any pallet line `<L>`, `PalletBin_<L>_01` is the blocker (in front), `PalletBin_<L>_02` is the target. AMR1 extracts the blocker → holds at stay_zone → AMR2 retrieves the target → AMR1 places the blocker into the former target slot. This is **version 4**: it processes a *queue* of orders (`target_pallets` list), not just one, and delivers each target to the PackingStation. The goal is one standardized, line-agnostic algorithm that works for any pallet line.
 
 ## Workspace layout (important)
 
-- Project root: `/home/nsl/Capstone-version4_complete/`
-- This version is **self-isolated**. It ships its own colcon overlay at `colcon_ws/` (built with `--symlink-install`) and every IPC/log/result path in `pallet_rules.yaml` and `isaac_lift_bridge.py` is hardcoded to `/home/nsl/Capstone-version4_complete/...`. It does **not** share code with `humble_ws/src/capstone`, `amr_multi_ws`, or `amr_one_ws`.
-- **Every terminal must `source use_v4_env.sh` first** (sourcing one of the legacy overlays in the same shell makes `amr_navigation` fall back to old code and write results to the wrong folder). Verify with `ros2 pkg prefix amr_navigation` → must print `/home/nsl/Capstone-version4_complete/colcon_ws/install/amr_navigation`.
+- Project root: `~/Capstone-Capstone_version4_2/` (`$CAPSTONE_ROOT`). Ported from the original Ubuntu 22.04 / ROS 2 Humble machine (`/home/nsl/Capstone-version4_complete/`) to Ubuntu 24.04 / ROS 2 Jazzy.
+- The `amr_navigation` package is **symlinked** into the shared overlay at `~/IsaacSim-ros_workspaces/jazzy_ws/src/capstone/amr_navigation` → `~/Capstone-Capstone_version4_2/amr_navigation`, built there with `iw_hub_navigation` via `colcon build --symlink-install`.
+- Paths are **no longer hardcoded**: every IPC/log/result/map path in `pallet_rules.yaml`, `capstone_task_planner.py`, and `isaac_lift_bridge.py` resolves from `$CAPSTONE_ROOT` / `$CAPSTONE_LIFT_DIR` (injected at launch by `amr_navigation.launch.py`; the YAML keeps them as comments). Override via those env vars, not by editing YAML.
+- **Every terminal must `source use_v4_env.sh` first** (sets `$CAPSTONE_ROOT`/`$CAPSTONE_LIFT_DIR`, sources Jazzy + the `jazzy_ws` overlay). Verify with `ros2 pkg prefix amr_navigation` → `~/IsaacSim-ros_workspaces/jazzy_ws/install/amr_navigation`.
 
 ## File ownership (where to look)
 
@@ -48,25 +49,26 @@ In-place rotation behavior (shared `_compute_braked_angular_z` via `_run_forward
 
 ## Common commands
 
-**Every terminal starts by sourcing the isolated env:**
+**Every terminal starts by sourcing the env:**
 ```bash
-source /home/nsl/Capstone-version4_complete/use_v4_env.sh
-ros2 pkg prefix amr_navigation   # sanity-check: must point at .../Capstone-version4_complete/colcon_ws/...
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
+ros2 pkg prefix amr_navigation   # sanity-check → ~/IsaacSim-ros_workspaces/jazzy_ws/install/amr_navigation
 ```
 
 **Build (after editing planner/logic):**
 ```bash
-source /home/nsl/Capstone-version4_complete/use_v4_env.sh
-cd /home/nsl/Capstone-version4_complete/colcon_ws
-colcon build --packages-select amr_navigation --symlink-install
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
+cd ~/IsaacSim-ros_workspaces/jazzy_ws
+colcon build --packages-select amr_navigation iw_hub_navigation --symlink-install
+source install/local_setup.bash
 ```
-YAML changes do NOT require a rebuild (params loaded at planner launch). Never rebuild `amr_multi_ws`/`amr_one_ws` for this project.
+YAML changes do NOT require a rebuild (params loaded at planner launch).
 
 **Run sequence (4 terminals, each sources `use_v4_env.sh` first):**
-1. Isaac Sim: `~/isaacsim/isaac-sim.sh --enable isaacsim.ros2.bridge` → load stage → Script Editor: run `amr_navigation/isaac_lift_bridge.py` → Play.
-2. Nav2 + RViz: `ros2 launch iw_hub_navigation multiple_robot_iw_hub_navigation.launch.py map:=/home/nsl/Capstone-version4_complete/occupancy_map/maps/Map01.yaml use_rviz:=True`
+1. Isaac Sim: `~/isaacsim/isaac-sim.sh --enable isaacsim.ros2.bridge` → load `environment/usd/Capston_Map01_RE.usd` → Script Editor: run `amr_navigation/isaac_lift_bridge.py` → Play (confirm `/clock` publishes).
+2. Nav2 + RViz: `ros2 launch iw_hub_navigation multiple_robot_iw_hub_navigation.launch.py map:=$CAPSTONE_ROOT/occupancy_map/maps/Map01.yaml use_rviz:=True`
 3. Planner: `ros2 launch amr_navigation amr_navigation.launch.py`
-4. Optional log: `tail -f /home/nsl/Capstone-version4_complete/iw_hub_ros_log`
+4. Optional log: `tail -f $CAPSTONE_ROOT/iw_hub_ros_log`
 
 **Restart cleanly when stale processes interfere:**
 ```bash

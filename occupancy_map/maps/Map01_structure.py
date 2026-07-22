@@ -1,8 +1,16 @@
+import os
+
 import omni
 from pxr import Usd, UsdGeom
 
 
-OUTPUT_PATH = "/home/nsl/Capston_workspace/occupancy_map/maps/Map01_prim_structure.txt"
+# Runs inside the Isaac Sim Script Editor (no ROS); resolve via $CAPSTONE_ROOT.
+CAPSTONE_ROOT = os.path.expanduser(
+    os.environ.get("CAPSTONE_ROOT", "~/Capstone-Capstone_version4_2")
+)
+OUTPUT_PATH = os.path.join(
+    CAPSTONE_ROOT, "occupancy_map", "maps", "Map01_prim_structure.txt"
+)
 KEYWORD = "PalletBin"
 EXTRA_TOP_LEVEL_PRIMS = ("/Root/PackingStation")
 TOP_LEVEL_PREFIX = "/Root/"

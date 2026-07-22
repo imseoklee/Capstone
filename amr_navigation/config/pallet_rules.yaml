@@ -5,22 +5,22 @@
       - "PalletBin_B_01"
       - "PalletBin_I_01"
       - "PalletBin_H_01"
-    target_pallets:
-      - "PalletBin_B_02"
     obstacle_suffix: "01"
     target_suffix: "02"
+    # 주문 목록은 config 가 아니라 amr_navigation/config/PalletBin_Order 파일에서 읽는다
+    # (launch 가 order_file 경로 주입). 아래 target_pallet 은 파일이 비었을 때의 단일
+    # fallback 이다.
     target_pallet: "PalletBin_B_02"
-    # NOTE: a duplicate `target_pallets` key used to sit here and (YAML last-wins)
-    # silently truncated every run to just B_02. Removed so the order queue at the
-    # top (A/B/I/H) is actually honored.
-    pallet_delete_cmd_file: "/home/nsl/Capstone-version4_complete/amr_navigation/config/pallet_delete.json"
+    # File/dir paths are injected at launch by amr_navigation.launch.py, computed
+    # from $CAPSTONE_ROOT (default ~/Capstone-Capstone_version4_2) and $CAPSTONE_LIFT_DIR.
+    # Set those env vars instead of hardcoding a per-machine path here.
+    # pallet_delete_cmd_file: <injected: $CAPSTONE_LIFT_DIR/pallet_delete.json>
     amr2_packing_post_delete_wait_sec: 0.5
     amr2_packing_turn_target_offset_rad: 3.1415926536
     amr2_packing_turn_tolerance: 0.05
     amr2_packing_turn_gain: 1.5
     amr2_packing_turn_max_angular_speed: 0.9
-    prim_structure_file: "/home/nsl/Capstone-version4_complete/occupancy_map/maps/Map01_prim_structure.txt"
-    robot_structure_file: "/home/nsl/Capstone-version4_complete/occupancy_map/maps/Map01_robot_structure.txt"
+    # prim_structure_file / robot_structure_file: injected at launch from $CAPSTONE_ROOT
     pre_dock_distance: 2.5
     pre_dock_position_handoff_tolerance: 0.1
     amr2_pre_dock_position_handoff_tolerance: 0.20
@@ -116,10 +116,14 @@
     lift_align_heading_gain: 2.4
     lift_align_heading_gain_max: 4.2
     lift_align_heading_gain_ramp_error: 0.18
-    lift_align_max_angular_speed: 0.4              # unloaded (lift_up 직전): final 0.4 rad/s
-    lift_align_loaded_max_angular_speed: 0.5       # loaded (lift_down 직전): final 0.5 rad/s
+    lift_align_max_angular_speed: 0.4              # (참고) cruise 캡이 우선 적용됨 → 아래 lift_align_cruise_angular_speed 로 실제 상한 결정
+    lift_align_loaded_max_angular_speed: 0.5       # (참고) cruise 캡이 우선 적용됨
     lift_align_min_angular_speed: 0.15             # was 0.9 (brake가 자연 감속하도록 낮춤)
     lift_align_loaded_min_angular_speed: 0.20      # was 0.4
+    # lift 올리기/내리기 직전 회전 정렬 cruise 속도. stiction 돌파(초기 breakaway) 이후의
+    # 실제 정렬 회전 속도를 이 값으로 캡한다. 6초에 20도(=0.349 rad) → 0.0582 rad/s.
+    # unloaded(lift_up 직전)/loaded(lift_down 직전) lift_align 양쪽에 동일 적용.
+    lift_align_cruise_angular_speed: 0.0582
     # lift_align 전용 boost ceiling (다른 phase는 in_place_breakaway_static_max=2.0 유지).
     in_place_breakaway_lift_align_static_max_angular_speed: 1.2
     # lift_align 전용 breakaway 속도 상승 ramp (다른 phase는 in_place_breakaway_ramp_sec=1.0).
@@ -158,7 +162,10 @@
     stay_zone_arrive_tolerance: 0.05
     stay_reverse_brake_distance: 0.6
     stay_reverse_creep_speed: 0.12
-    packing_station_prim: "/Root/PackingStation"
+    # 협업 Relocation: PackingStation 은 하나만 사용(AMR2 target 배달 전용, AMR1 은
+    # relocation 이라 배달지 충돌 없음). One_AMR USD 이식으로 프림 이름이 _01 로 바뀜
+    # (좌표는 기존 단일 station 과 동일). _02 는 협업에서 사용하지 않는다.
+    packing_station_prim: "/Root/PackingStation_01"
     packing_station_x: -9.056734933448762
     packing_station_y: -11.017332251450735
     packing_station_yaw: 0.0
@@ -169,8 +176,7 @@
     loaded_rotation_speed_scale: 0.3
     lift_joint_name: "lift_joint"
     lift_target_position: 0.04
-    lift_cmd_file: "/home/nsl/Capstone-version4_complete/amr_navigation/config/lift_cmd.json"
-    lift_state_file: "/home/nsl/Capstone-version4_complete/amr_navigation/config/lift_state.json"
+    # lift_cmd_file / lift_state_file: injected at launch from $CAPSTONE_LIFT_DIR
     lift_state_tolerance: 0.02
     lift_completion_tolerance: 0.001
     lift_lower_completion_tolerance: 0.02
@@ -179,8 +185,7 @@
     lift_publish_count: 10
     lift_publish_period_sec: 0.1
     lift_trigger_topic_suffix: "lift_cmd"
-    robot_log_dir: "/home/nsl/Capstone-version4_complete"
-    result_dir: "/home/nsl/Capstone-version4_complete/result"
+    # robot_log_dir / result_dir: injected at launch from $CAPSTONE_ROOT
     goal_frame_id: "map"
     map_offset_x: 0.0
     map_offset_y: 0.0

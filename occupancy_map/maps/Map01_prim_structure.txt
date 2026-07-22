@@ -22,4 +22,4 @@
 /Root/PalletBin_K_01 | position=(-6.234703, 7.900003, 0.292354)
 /Root/PalletBin_L_02 | position=(-7.573372, 10.100001, 0.292354)
 /Root/PalletBin_L_01 | position=(-6.229089, 10.100004, 0.292354)
-/Root/PackingStation | position=(-9.056735, -11.017332, 0.000000)
+/Root/PackingStation_01 | position=(-9.056735, -11.017332, 0.000000)

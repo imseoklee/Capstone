@@ -1,0 +1,12 @@
+# 주문 목록 (PalletBin_Order) — 협업 2 AMR 이 함께 처리.
+# 규칙: 한 줄에 한 주문(콤마 구분도 허용), 빈 줄과 `#` 주석은 무시.
+# 유효 주문: PalletBin_A_02 ~ PalletBin_L_02 (blocker _01 은 자동 계산).
+#
+# - 처리 순서는 우선순위 정렬(sort_orders_by_priority, 예 E_02 > B_02)로 재정렬됨.
+# - 이 파일 편집은 재빌드 불필요 — 플래너만 재시작하면 반영.
+#
+# 예) 다중주문:
+#   PalletBin_B_02
+#   PalletBin_H_02
+
+PalletBin_B_02

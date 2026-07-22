@@ -28,6 +28,7 @@ setup(
         "console_scripts": [
             "initial_pose_publisher = amr_navigation.initial_pose_publisher:main",
             "capstone_task_planner = amr_navigation.capstone_task_planner:main",
+            "experiment_runner = amr_navigation.experiment_runner:main",
         ],
     },
 )

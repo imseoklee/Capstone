@@ -1,4 +1,5 @@
 import math
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,8 +37,26 @@ class PreDockProcessResult:
     pre_dock_yaw: float
 
 
-PRIM_STRUCTURE_FILE = "/home/nsl/Capstone-version4_complete/occupancy_map/maps/Map01_prim_structure.txt"
-ROBOT_STRUCTURE_FILE = "/home/nsl/Capstone-version4_complete/occupancy_map/maps/Map01_robot_structure.txt"
+def _default_capstone_root() -> Path:
+    """Resolve the Capstone repo root without hardcoding a per-machine path.
+
+    Priority: $CAPSTONE_ROOT env var -> nearest ancestor directory that
+    contains ``occupancy_map/maps`` (works when run from the source tree,
+    e.g. loaded by file path inside Isaac Sim) -> ``~/Capstone-Capstone_version4_2``.
+    """
+    env_root = os.environ.get("CAPSTONE_ROOT")
+    if env_root:
+        return Path(env_root).expanduser()
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "occupancy_map" / "maps").is_dir():
+            return parent
+    return Path("~/Capstone-Capstone_version4_2").expanduser()
+
+
+_CAPSTONE_ROOT = _default_capstone_root()
+PRIM_STRUCTURE_FILE = str(_CAPSTONE_ROOT / "occupancy_map" / "maps" / "Map01_prim_structure.txt")
+ROBOT_STRUCTURE_FILE = str(_CAPSTONE_ROOT / "occupancy_map" / "maps" / "Map01_robot_structure.txt")
 
 ROBOT_PRIM_PATHS = (
     "/iw_hub_ROS",
@@ -128,6 +147,27 @@ def blocker_name_from_target(target_name: str) -> Optional[str]:
     if not target_name.endswith("_02"):
         return None
     return target_name[:-2] + "01"
+
+
+def load_order_list(order_file: str) -> List[str]:
+    """PalletBin_Order 파일에서 주문(target 팔레트) 목록을 순서대로 읽는다.
+
+    `#` 주석(인라인 포함)·빈 줄 무시, 줄바꿈/콤마 모두 구분자로 허용. 파일이 없거나
+    비면 빈 리스트. 순서는 파일에 적힌 그대로 보존한다(중복도 그대로).
+    """
+    path = Path(order_file)
+    if not path.exists():
+        return []
+    orders: List[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()  # 인라인 주석 제거
+        if not line:
+            continue
+        for token in line.split(","):
+            token = token.strip()
+            if token:
+                orders.append(token)
+    return orders
 
 
 _ORDER_KEY_RE = re.compile(r"^(?:PalletBin_)?([A-Za-z]+)_?(\d+)$")

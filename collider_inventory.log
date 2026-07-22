@@ -1,4 +1,4 @@
-# 4469 prims with CollisionAPI
+# 4445 prims with CollisionAPI
 # --- counts by /Root/<asset> prefix (pick prefixes to disable) ---
    461  /Root/Shelf_0
    461  /Root/Shelf_01
@@ -115,30 +115,6 @@
      1  /Root/SM_BracketSlot41
      1  /Root/SM_BracketSlot8
      1  /Root/SM_BracketSlot9
-     1  /Root/SM_CeilingA_6X17
-     1  /Root/SM_CeilingA_6X19
-     1  /Root/SM_CeilingA_6X21
-     1  /Root/SM_CeilingA_6X23
-     1  /Root/SM_CeilingA_6X25
-     1  /Root/SM_CeilingA_6X27
-     1  /Root/SM_CeilingA_6X28
-     1  /Root/SM_CeilingA_6X29
-     1  /Root/SM_CeilingA_6X30
-     1  /Root/SM_CeilingA_6X31
-     1  /Root/SM_CeilingA_6X34
-     1  /Root/SM_CeilingA_6X36
-     1  /Root/SM_CeilingA_6X37
-     1  /Root/SM_CeilingA_6X38
-     1  /Root/SM_CeilingA_6X39
-     1  /Root/SM_CeilingA_6X40
-     1  /Root/SM_CeilingA_6X41
-     1  /Root/SM_CeilingA_6X42
-     1  /Root/SM_CeilingA_6X43
-     1  /Root/SM_CeilingA_6X58
-     1  /Root/SM_CeilingA_6X75
-     1  /Root/SM_CeilingA_6X76
-     1  /Root/SM_CeilingA_6X77
-     1  /Root/SM_CeilingA_6X84
      1  /Root/SM_FuseBox_24
      1  /Root/SM_FuseBox_25
      1  /Root/SM_PillarA_9M4
@@ -3132,30 +3108,6 @@
 /Root/SM_BracketSlot41/SM_BracketSlot
 /Root/SM_BracketSlot8/SM_BracketSlot
 /Root/SM_BracketSlot9/SM_BracketSlot
-/Root/SM_CeilingA_6X17/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X19/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X21/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X23/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X25/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X27/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X28/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X29/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X30/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X31/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X34/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X36/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X37/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X38/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X39/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X40/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X41/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X42/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X43/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X58/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X75/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X76/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X77/SM_CeilingA_6X6
-/Root/SM_CeilingA_6X84/SM_CeilingA_6X6
 /Root/SM_FuseBox_24/SM_FuseBox_01
 /Root/SM_FuseBox_25/SM_FuseBox_04
 /Root/SM_LampCeilingA_23/SM_LampCeilingA_04/Section0

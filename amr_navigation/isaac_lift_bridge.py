@@ -1,4 +1,5 @@
 import json
+import math
 import omni.physx as _physx
 import omni.timeline
 import omni.usd
@@ -25,6 +26,19 @@ try:
 except ImportError:  # pragma: no cover - only resolved inside Isaac Sim
     og = None
 
+# This script runs inside Isaac Sim (no ROS/ament), so paths come from env vars
+# with portable defaults. $CAPSTONE_LIFT_DIR must match the planner's
+# lift_cmd_file/lift_state_file (see amr_navigation.launch.py).
+_LIFT_CONFIG_DIR = os.path.expanduser(
+    os.environ.get(
+        "CAPSTONE_LIFT_DIR",
+        "~/IsaacSim-ros_workspaces/jazzy_ws/src/capstone/amr_navigation/config",
+    )
+)
+_CAPSTONE_ROOT = os.path.expanduser(
+    os.environ.get("CAPSTONE_ROOT", "~/Capstone-Capstone_version4_2")
+)
+
 ROBOT_PRIM_BY_NAMESPACE = {
     "iw_hub_ros": "/iw_hub_ROS",
     "iw_hub_ros_01": "/iw_hub_ROS_01",
@@ -33,6 +47,12 @@ ROBOT_PRIM_BY_NAMESPACE = {
 HIGH_FRICTION_VALUE = 10000.0
 PHYSICS_MATERIAL_PRIM_PATH = "/Root/Looks/CapstoneHighFrictionPhysics"
 PALLET_PRIM_PREFIX = "PalletBin_"
+# PackingStation prim 트리의 콜라이더를 끈다(AMR 이 배달 진입 시 부딪히지 않게).
+# 경로에 이 키워드가 들어간 모든 prim 이 대상(/Root/PackingStation_01 …).
+PACKING_STATION_PRIM_KEYWORD = "PackingStation"
+# 배달로 숨긴(MakeInvisible) 팔레트는 콜라이더가 남아 AMR 과 충돌한다. 그래서 초기 pose
+# 기준 +X 로 크게 옮겨(그레이브야드) 경로에서 치운다(reset 시 초기 슬롯으로 복원).
+PALLET_GRAVEYARD_OFFSET_X = 1000.0
 
 # === Decorative-collision policy (CPU physics reduction) ===
 # Headless was CPU-physics-bound (kit ~511% CPU); some warehouse meshes fail GPU
@@ -62,9 +82,7 @@ COLLISION_KEEP_PATH_PREFIXES = [
     "/Root/SM_floor",     # warehouse floor tiles
     "/Root/GroundPlane",  # physics ground plane
 ]
-COLLIDER_INVENTORY_LOG_PATH = (
-    "/home/nsl/Capstone-version4_complete/collider_inventory.log"
-)
+COLLIDER_INVENTORY_LOG_PATH = os.path.join(_CAPSTONE_ROOT, "collider_inventory.log")
 LIFT_CONTACT_PRIM_PATHS = [
     "/iw_hub_ROS/lift",
     "/iw_hub_ROS_01/lift",
@@ -91,11 +109,21 @@ WHEEL_CONTACT_PRIM_PATHS = [
 WHEEL_FRICTION_VALUE = 5.0
 WHEEL_PHYSICS_MATERIAL_PRIM_PATH = "/Root/Looks/CapstoneWheelFrictionPhysics"
 
-LIFT_CMD_PATH = "/home/nsl/Capstone-version4_complete/amr_navigation/config/lift_cmd.json"
-LIFT_STATE_PATH = "/home/nsl/Capstone-version4_complete/amr_navigation/config/lift_state.json"
-TARGET_VISUAL_CMD_PATH = "/home/nsl/Capstone-version4_complete/amr_navigation/config/target_visual.json"
-PALLET_DELETE_CMD_PATH = "/home/nsl/Capstone-version4_complete/amr_navigation/config/pallet_delete.json"
-BRIDGE_LOG_PATH = "/home/nsl/Capstone-version4_complete/isaac_lift_bridge_log"
+LIFT_CMD_PATH = os.path.join(_LIFT_CONFIG_DIR, "lift_cmd.json")
+LIFT_STATE_PATH = os.path.join(_LIFT_CONFIG_DIR, "lift_state.json")
+TARGET_VISUAL_CMD_PATH = os.path.join(_LIFT_CONFIG_DIR, "target_visual.json")
+PALLET_DELETE_CMD_PATH = os.path.join(_LIFT_CONFIG_DIR, "pallet_delete.json")
+# 반복 실험(experiment_runner): coordinator 가 reset_cmd.json(seq + poses)을 쓰면 브리지가
+# 로봇을 초기위치로 teleport + 팔레트 위치·가시성 복원 + lift 0 하고 reset_state.json 에
+# done_seq 를 남긴다. (One_AMR 반복 실험 인프라와 동일 포맷.)
+RESET_CMD_PATH = os.path.join(_LIFT_CONFIG_DIR, "reset_cmd.json")
+RESET_STATE_PATH = os.path.join(_LIFT_CONFIG_DIR, "reset_state.json")
+ROBOT_SPAWN_Z = 0.08  # Map01_robot_structure.txt 의 로봇 z
+# reset 은 timeline Stop→Play 로 스테이지를 authored 초기상태로 네이티브 리셋한다(로봇·
+# 팔레트·lift 전부, 텔레포트 아티팩트/튕김 없음). Play 후 물리 씬·dc 핸들이 재빌드되므로,
+# 이 프레임 수만큼 기다린 뒤 dc 핸들을 재획득하고 lift0 + reset_state 를 기록한다.
+RESET_REINIT_FRAMES = 20
+BRIDGE_LOG_PATH = os.path.join(_CAPSTONE_ROOT, "isaac_lift_bridge_log")
 LIFT_JOINT_NAME = "lift_joint"
 POLL_INTERVAL = 1
 LIFT_RAMP_DURATION_SEC = 0.5
@@ -171,6 +199,14 @@ class LiftBridgeRuntime:
         self._last_pallet_delete_cmd = None
         self._last_pallet_delete_mtime = self._get_pallet_delete_mtime()
         self._deleted_pallet_prim_paths = set()
+        # 반복 실험 reset IPC 상태.
+        self._last_reset_seq = None
+        self._last_reset_mtime = self._get_reset_mtime()
+        # Stop/Play 리셋 후처리: play 후 dc 재획득·lift0·reset_state 를 몇 프레임 뒤에 한다.
+        self._pending_reset_seq = None
+        self._reset_reinit_countdown = 0
+        # 반복 실험 reset 시 팔레트를 초기 좌표로 되돌리기 위한 prim_structure 파싱.
+        self._pallet_initial_poses = self._load_pallet_initial_poses()
         self._timeline_subscription = None
         self._step_count = 0
         self._sim_time = 0.0
@@ -183,6 +219,7 @@ class LiftBridgeRuntime:
         self._subscribe_timeline_events()
         self._log_startup_status()
         self._apply_high_friction_material()
+        self._disable_packing_station_collision()
         self._clear_stale_target_highlights()
         # MakeInvisible() persists in the USD stage — without this restore, a
         # pallet delivered in a previous run stays hidden across new runs.
@@ -469,6 +506,41 @@ class LiftBridgeRuntime:
             f"collider off on {disabled_col} prim(s); {kept} kept (AMR/pallet/floor)."
         )
 
+    def _disable_packing_station_collision(self) -> None:
+        """PackingStation prim 트리의 콜라이더를 명시적으로 비활성한다.
+
+        일반 decor 정책(disable-all-except-keep)이 이미 끄지만, PackingStation 을 확실히
+        보장하기 위한 타깃 처리. Stop 이 세션 레이어 opinion 을 되돌리므로 Play 마다도
+        재적용한다.
+        """
+        stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return
+        disabled = 0
+        try:
+            for prim in stage.Traverse():
+                if PACKING_STATION_PRIM_KEYWORD not in str(prim.GetPath()):
+                    continue
+                if not prim.HasAPI(UsdPhysics.CollisionAPI):
+                    continue
+                try:
+                    col = UsdPhysics.CollisionAPI(prim)
+                    attr = col.GetCollisionEnabledAttr()
+                    if not attr:
+                        attr = col.CreateCollisionEnabledAttr(False)
+                    attr.Set(False)
+                    disabled += 1
+                except Exception as exc:  # noqa: BLE001
+                    _emit_bridge_log(
+                        f"[WARN] PackingStation collision disable failed {prim.GetPath()}: {exc}"
+                    )
+        except Exception as exc:  # noqa: BLE001
+            _emit_bridge_log(f"[WARN] PackingStation collision traverse failed: {exc}")
+            return
+        _emit_bridge_log(
+            f"[INFO] Disabled collision on {disabled} PackingStation prim(s)."
+        )
+
     def _apply_camera_render_policy(self) -> None:
         """카메라 RGB 렌더 on/off 정책 적용 + 이전 부작용 복구.
 
@@ -645,13 +717,18 @@ class LiftBridgeRuntime:
             self._restore_all_pallet_visibility()
         elif event_type == int(omni.timeline.TimelineEventType.PLAY):
             _emit_bridge_log("[INFO] Isaac Sim timeline started. Waiting for a fresh target pallet command.")
+            # Stop 이 세션 레이어 콜라이더 opinion 을 되돌리므로 Play 마다 재적용.
+            self._disable_packing_station_collision()
             self._clear_stale_target_highlights()
             # Guarantee a clean slate at the start of every run even if a previous
             # delete lingered (e.g. Stop was skipped or the stage was reloaded with
             # a saved invisible opinion). The planner only deletes after a delivery,
             # so restoring here is always safe.
             self._restore_all_pallet_visibility()
-            self._last_target_visual_mtime = self._get_target_visual_mtime()
+            # Stop 이 하이라이트를 지웠으므로 Play 후 반드시 재적용해야 한다. mtime 을 None
+            # 으로 두어 다음 physics-step 이 강제 재읽기·재적용하게 한다(현재 mtime 으로
+            # 세팅하면 early-return 에 걸려 하이라이트가 영영 안 뜨는 버그).
+            self._last_target_visual_mtime = None
             self._last_target_visual_cmd = None
 
     def _log_startup_status(self) -> None:
@@ -905,6 +982,141 @@ class LiftBridgeRuntime:
         self._last_pallet_delete_cmd = prim_path
         self._hide_pallet_prim(prim_path)
 
+    def _get_reset_mtime(self):
+        try:
+            return os.path.getmtime(RESET_CMD_PATH)
+        except OSError:
+            return None
+
+    def _read_reset_cmd(self) -> None:
+        """반복 실험: reset_cmd.json(seq+poses)을 감지해 로봇 teleport + 팔레트 복원 +
+        lift 0 을 수행하고 reset_state.json 에 done_seq 를 기록한다."""
+        current_mtime = self._get_reset_mtime()
+        if current_mtime == self._last_reset_mtime:
+            return
+        self._last_reset_mtime = current_mtime
+        if current_mtime is None:
+            return
+        try:
+            with open(RESET_CMD_PATH, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (FileNotFoundError, json.JSONDecodeError, ValueError):
+            return
+        seq = data.get("seq")
+        if seq is None or seq == self._last_reset_seq:
+            return
+        self._last_reset_seq = seq
+        # Stop/Play 네이티브 리셋: PhysX 가 모든 prim(로봇·팔레트·lift)을 authored 초기
+        # 상태로 되돌린다. 텔레포트 아티팩트(튕김)도, RigidBody 토글 크래시도 없다. 또
+        # _stabilize_pallet_contacts 의 maxDepenVel 캡이 이때(Play) 활성화된다. STOP
+        # 핸들러가 팔레트 가시성 복원, PLAY 핸들러가 friction/packing/highlight 재적용.
+        # reset_cmd 의 poses 는 authored 위치와 동일하므로 무시한다.
+        try:
+            timeline = omni.timeline.get_timeline_interface()
+            timeline.stop()
+            timeline.play()
+            _emit_bridge_log(
+                f"[INFO] Reset seq={seq}: timeline Stop->Play (native reset to authored initial)."
+            )
+        except Exception as exc:  # noqa: BLE001
+            _emit_bridge_log(f"[WARN] Reset seq={seq} stop/play failed: {exc}")
+        # Stop/Play 후 물리 씬·dc 핸들이 재빌드되어 stale 하다. 몇 프레임 뒤
+        # _on_physics_step 에서 dc 재획득 + lift0 + reset_state 를 기록한다.
+        self._pending_reset_seq = seq
+        self._reset_reinit_countdown = RESET_REINIT_FRAMES
+
+    def _teleport_robot(self, namespace: str, x, y, yaw) -> bool:
+        art = self._articulations.get(namespace)
+        if art is None or self._dc is None:
+            return False
+        try:
+            from omni.isaac.dynamic_control import _dynamic_control
+        except ImportError:
+            try:
+                import omni.isaac.dynamic_control._dynamic_control as _dynamic_control
+            except Exception:
+                return False
+        try:
+            root = self._dc.get_articulation_root_body(art)
+            tf = _dynamic_control.Transform()
+            tf.p = (float(x), float(y), ROBOT_SPAWN_Z)
+            # z 축 회전(yaw)만 → quaternion (0,0,sin(yaw/2),cos(yaw/2)).
+            half = float(yaw) * 0.5
+            tf.r = (0.0, 0.0, math.sin(half), math.cos(half))
+            self._dc.set_rigid_body_pose(root, tf)
+            self._dc.set_rigid_body_linear_velocity(root, (0.0, 0.0, 0.0))
+            self._dc.set_rigid_body_angular_velocity(root, (0.0, 0.0, 0.0))
+            self._dc.wake_up_articulation(art)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _emit_bridge_log(f"[WARN] Teleport failed for {namespace}: {exc}")
+            return False
+
+    def _load_pallet_initial_poses(self):
+        """prim_structure.txt 에서 PalletBin_* 초기 좌표를 읽는다."""
+        poses = {}
+        path = os.path.join(
+            _CAPSTONE_ROOT, "occupancy_map", "maps", "Map01_prim_structure.txt"
+        )
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                for line in handle:
+                    if "PalletBin" not in line or "|" not in line:
+                        continue
+                    left, _, right = line.partition("|")
+                    prim_path = left.strip()
+                    if "position=" not in right:
+                        continue
+                    nums = right.split("position=")[1].strip().strip("()").split(",")
+                    if len(nums) >= 3:
+                        poses[prim_path] = (
+                            float(nums[0]),
+                            float(nums[1]),
+                            float(nums[2]),
+                        )
+        except Exception as exc:  # noqa: BLE001
+            _emit_bridge_log(f"[WARN] Failed to load pallet initial poses: {exc}")
+        return poses
+
+    def _restore_pallet_positions(self, log: bool = True) -> None:
+        """각 팔레트 rigid body 를 초기 좌표로 teleport(속도 0). settle 재고정 시 log=False."""
+        if not self._pallet_initial_poses or self._dc is None:
+            return
+        try:
+            from omni.isaac.dynamic_control import _dynamic_control
+        except ImportError:
+            try:
+                import omni.isaac.dynamic_control._dynamic_control as _dynamic_control
+            except Exception:
+                return
+        restored = 0
+        for prim_path, (x, y, z) in self._pallet_initial_poses.items():
+            try:
+                rb = self._dc.get_rigid_body(prim_path)
+                if rb == 0:
+                    continue
+                tf = _dynamic_control.Transform()
+                tf.p = (float(x), float(y), float(z))
+                tf.r = (0.0, 0.0, 0.0, 1.0)
+                self._dc.set_rigid_body_pose(rb, tf)
+                self._dc.set_rigid_body_linear_velocity(rb, (0.0, 0.0, 0.0))
+                self._dc.set_rigid_body_angular_velocity(rb, (0.0, 0.0, 0.0))
+                restored += 1
+            except Exception:  # noqa: BLE001
+                continue
+        if log:
+            _emit_bridge_log(f"[INFO] Restored {restored} pallet position(s) to initial.")
+
+    def _write_reset_state(self, seq) -> None:
+        try:
+            state_dir = os.path.dirname(RESET_STATE_PATH)
+            if state_dir:
+                os.makedirs(state_dir, exist_ok=True)
+            with open(RESET_STATE_PATH, "w", encoding="utf-8") as handle:
+                json.dump({"done_seq": seq}, handle)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _restore_all_pallet_visibility(self) -> None:
         """Bring every PalletBin_* prim back to visible at bridge startup.
 
@@ -956,6 +1168,39 @@ class LiftBridgeRuntime:
                 f"[WARN] Failed to reset pallet delete command file: {exc}"
             )
 
+    def _teleport_pallet_away(self, prim_path: str) -> None:
+        """배달로 숨긴 팔레트를 멀리(그레이브야드) 텔레포트해 AMR 이 안 보이는 콜라이더와
+        충돌하지 않게 한다. 초기 pose 기준 +X 로 크게 이동(팔레트마다 x 가 달라 겹치지
+        않음). reset 의 _restore_pallet_positions 가 초기 슬롯으로 되돌린다."""
+        if self._dc is None:
+            return
+        init = self._pallet_initial_poses.get(prim_path)
+        if init is None:
+            return
+        try:
+            from omni.isaac.dynamic_control import _dynamic_control
+        except ImportError:
+            try:
+                import omni.isaac.dynamic_control._dynamic_control as _dynamic_control
+            except Exception:
+                return
+        try:
+            rb = self._dc.get_rigid_body(prim_path)
+            if rb == 0:
+                return
+            tf = _dynamic_control.Transform()
+            tf.p = (
+                float(init[0]) + PALLET_GRAVEYARD_OFFSET_X,
+                float(init[1]),
+                float(init[2]),
+            )
+            tf.r = (0.0, 0.0, 0.0, 1.0)
+            self._dc.set_rigid_body_pose(rb, tf)
+            self._dc.set_rigid_body_linear_velocity(rb, (0.0, 0.0, 0.0))
+            self._dc.set_rigid_body_angular_velocity(rb, (0.0, 0.0, 0.0))
+        except Exception:  # noqa: BLE001
+            return
+
     def _hide_pallet_prim(self, prim_path: str) -> None:
         if prim_path in self._deleted_pallet_prim_paths:
             return
@@ -975,8 +1220,11 @@ class LiftBridgeRuntime:
             imageable = UsdGeom.Imageable(prim)
             imageable.MakeInvisible()
             self._deleted_pallet_prim_paths.add(prim_path)
+            # 시각만 숨기면 콜라이더/rigid body 가 남아 AMR 이 안 보이는 팔레트와 충돌한다.
+            # → 배달된 팔레트를 멀리 치워 경로에서 제거(reset 시 초기 슬롯으로 복원).
+            self._teleport_pallet_away(prim_path)
             _emit_bridge_log(
-                f"[INFO] Pallet bin {prim_path} has been made invisible (visual delete)."
+                f"[INFO] Pallet bin {prim_path} has been made invisible (visual delete) and moved away."
             )
         except Exception as exc:
             _emit_bridge_log(
@@ -1300,10 +1548,30 @@ class LiftBridgeRuntime:
 
         self._sim_time += float(_dt)
         self._step_count += 1
+        # Stop/Play 리셋 후처리: play 로 물리 씬이 재빌드된 뒤 몇 프레임 기다렸다가 dc 핸들
+        # 재획득(리프트 복구) + lift0 + reset_state 기록. 재획득 전엔 stale 핸들을 쓰지
+        # 않도록 아래 정상 처리를 스킵한다.
+        if self._pending_reset_seq is not None:
+            self._reset_reinit_countdown -= 1
+            if self._reset_reinit_countdown <= 0:
+                seq = self._pending_reset_seq
+                self._pending_reset_seq = None
+                self._init_dynamic_control()
+                for namespace in self._targets:
+                    self._targets[namespace] = 0.0
+                    self._ramp_start_positions[namespace] = 0.0
+                    self._ramp_start_times[namespace] = self._sim_time
+                self._write_state({ns: 0.0 for ns in self._targets})
+                self._write_reset_state(seq)
+                _emit_bridge_log(
+                    f"[INFO] Reset seq={seq} finalize: dc handles re-acquired, lift=0."
+                )
+            return
         if self._step_count % POLL_INTERVAL == 0:
             self._read_cmd()
             self._read_target_visual_cmd()
             self._read_pallet_delete_cmd()
+            self._read_reset_cmd()
 
         states = {}
         for namespace, dof_handle in self._joints.items():

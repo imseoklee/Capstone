@@ -1,130 +1,206 @@
-# Capston Workspace
+# Capston Workspace (version4_2 · 협업 2 AMR)
 
-This workspace is the top-level folder for the capstone scenario.
+두 대의 AMR이 **협업**해 target 팔레트를 옮기는 시나리오. 어떤 pallet line `<L>`에서
+`PalletBin_<L>_01`은 앞을 막는 blocker, `PalletBin_<L>_02`가 target이다. **AMR1이
+blocker를 빼서 잡고 있다가 재배치**하고, **AMR2가 target을 회수해 PackingStation에
+배달**한다. 세 가지 실행 모드를 지원한다:
+
+- **협업 단일주문** — 2대가 1주문을 협업 처리(실험1 baseline). AMR1=blocker 제거·재배치, AMR2=target 회수·배달.
+- **협업 다중주문** — `PalletBin_Order` 파일의 주문 큐를 두 대가 협업으로 순차 처리(실험2). 완료된 target 팔레트만 시각적으로 사라짐.
+- **반복 실험** — 같은 주문세트를 N회 자동 반복(매 회차 로봇 초기위치 teleport + 팔레트 복원)해 처리시간의 평균/표준편차 산출.
+
+> `Capstone_One_AMR`(단일/독립 2대) 대비 이 레포는 **협업** 방식이다 — 단일 플래너 1개가
+> 두 AMR을 함께 지휘한다. 코드 변경 이력은 아래 [Version History](#version-history) 참고.
 
 ## Goal
 
-Two AMRs cooperate to move target pallets.
+For a selected target pallet:
+- `PalletBin_<L>_01` = blocker pallet
+- `PalletBin_<L>_02` = target pallet
 
-Before moving a target pallet, the AMRs must first move the blocking pallet in front of it.
+협업 흐름: AMR1이 blocker를 dig/lift → stay_zone으로 대기 → AMR2가 target을 dig/lift →
+PackingStation 배달 → AMR1이 blocker를 원래 target 슬롯으로 재배치 → 둘 다 home.
 
-## Pallet Naming Rule
+## Important Path
 
-- `PalletBin_A_01`
-- `PalletBin_A_02`
-- `PalletBin_B_01`
-- `PalletBin_B_02`
+Target environment: **ROS 2 Jazzy**. 머신별 경로는 `use_v4_env.sh` 가 세팅하는 두
+환경변수로 런타임 해석(경로 하드코딩 없음):
 
-Pallet bins ending with `01` are treated as obstacle pallets.
+- `CAPSTONE_ROOT` — this repo folder (default `~/Capstone-Capstone_version4_2`)
+- `CAPSTONE_LIFT_DIR` — lift/IPC json dir, in-Isaac 브리지와 공유 (default `~/IsaacSim-ros_workspaces/jazzy_ws/src/capstone/amr_navigation/config`)
+
+`amr_navigation` 패키지 소스는 이 폴더 안에 있고, 공유 오버레이 `jazzy_ws` 에
+**symlink** 되어 `iw_hub_navigation` 과 함께 거기서 빌드된다:
+
+- amr_navigation source: `~/Capstone-Capstone_version4_2/amr_navigation`
+  → symlinked at `~/IsaacSim-ros_workspaces/jazzy_ws/src/capstone/amr_navigation`
+- build overlay: `~/IsaacSim-ros_workspaces/jazzy_ws`
+
+모든 터미널은 먼저 `use_v4_env.sh` 를 source 해야 한다(`run_*.sh` 는 내부에서 자동 source).
 
 ## Folder Layout
 
-- `occupancy_map/`: static map files and map-related configuration
-- `amr_navigation/`: AMR movement logic, launch files, and navigation configuration
-- `environment/`: Isaac Sim USD environment files
+- `occupancy_map/` — map / robot·pallet structure files
+- `amr_navigation/` — planner, launch, config, Isaac lift bridge, experiment_runner
+- `environment/` — Isaac Sim USD files (`environment/usd/Capston_Map01_RE.usd`)
+- `tools/` — Isaac 자동시작 Kit 스크립트(`autostart.py`, `open_stage.py`)
+- `result/` — result summary / log (반복 실험은 `trial_<i>.json` + `summary.json`)
 
-## ROS 2 Variant Usage
-
-This folder is the **two-AMR** planner source and ships with its own isolated
-colcon overlay so it never mixes with the other workspaces on this machine.
-
-- source     : `/home/nsl/Capstone-version4_complete/amr_navigation`
-- overlay    : `/home/nsl/Capstone-version4_complete/colcon_ws`
-- load script: `/home/nsl/Capstone-version4_complete/use_v4_env.sh`
-
-Every terminal you use for this project (Isaac Sim / Nav2 / planner / log) MUST
-start by sourcing `use_v4_env.sh`. Do NOT mix with the older overlays below
-— if you source one of them in the same shell, `amr_navigation` falls back to
-the old code and writes results into the wrong folder:
-
-- legacy two-AMR overlay (do not use): `/home/nsl/IsaacSim-ros_workspaces/amr_multi_ws`, `use_multi_amr_env.sh`
-- legacy one-AMR overlay (do not use): `/home/nsl/IsaacSim-ros_workspaces/amr_one_ws`, `use_one_amr_env.sh`
-
-## Current Files
-
-- Environment USD: `environment/usd/Capston_Map01_RC.usd`
-- Occupancy map image: `occupancy_map/maps/Capston_Map01_RC.png`
-- Occupancy map yaml: `occupancy_map/maps/Map01.yaml`
-
-## Run Guide
-
-Use this order for the **two-AMR** setup. Open **fresh terminals** (close any
-shell where you previously sourced `use_multi_amr_env.sh` or `use_one_amr_env.sh`
-— their environment leaks into the next launch).
-
-Every terminal starts with the same line:
+## First-time Build
 
 ```bash
-source /home/nsl/Capstone-version4_complete/use_v4_env.sh
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
+cd ~/IsaacSim-ros_workspaces/jazzy_ws
+colcon build --packages-select amr_navigation iw_hub_navigation --symlink-install
+source install/local_setup.bash
 ```
 
-To confirm the env is clean, run once:
-
+env 확인:
 ```bash
-ros2 pkg prefix amr_navigation
-# must print: /home/nsl/Capstone-version4_complete/colcon_ws/install/amr_navigation
+ros2 pkg prefix amr_navigation   # -> ~/IsaacSim-ros_workspaces/jazzy_ws/install/amr_navigation
+echo "$CAPSTONE_ROOT"            # -> ~/Capstone-Capstone_version4_2
 ```
 
-If it prints any other path, this shell is contaminated — close it and open a
-new one.
-
-### Terminal 1: Isaac Sim
+## Quick Start (한 방)
 
 ```bash
-source /home/nsl/Capstone-version4_complete/use_v4_env.sh
-~/isaacsim/isaac-sim.sh --enable isaacsim.ros2.bridge
+~/Capstone-Capstone_version4_2/run_all.sh
+```
+gnome-terminal 3개(Isaac / Nav2+RViz / Planner)를 자동으로 띄운다. 순서는
+self-correcting(고정 sleep 아님): Nav2는 `/clock`을, Planner는 Nav2의 `bt_navigator`를
+기다렸다가 실행. 느린 머신이면 각 스크립트를 따로 실행해도 된다.
+
+전체 정지: `~/Capstone-Capstone_version4_2/stop_all.sh`
+
+## Run Guide (수동, 3~4 터미널)
+
+모든 터미널은 먼저 환경을 source 한다(`run_*.sh` 는 내부에서 자동 source):
+
+```bash
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
 ```
 
-After Isaac Sim opens:
-
-- load the stage
-- open Script Editor
-- run `/home/nsl/Capstone-version4_complete/amr_navigation/isaac_lift_bridge.py`
-- press `Play`
-
-### Terminal 2: Nav2 + RViz for Two AMRs
+### Terminal 1: Isaac Sim (완전 자동)
 
 ```bash
-source /home/nsl/Capstone-version4_complete/use_v4_env.sh
-
-ros2 launch iw_hub_navigation multiple_robot_iw_hub_navigation.launch.py \
-  map:=/home/nsl/Capstone-version4_complete/occupancy_map/maps/Map01.yaml \
-  use_rviz:=True
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
+cd ~/Capstone-Capstone_version4_2
+./run_isaac.sh
 ```
 
-### Terminal 3: Two-AMR Planner
+`run_isaac.sh` 는 `tools/autostart.py` 로 **스테이지 로드 + `isaac_lift_bridge.py` 실행 +
+Play/Stop/Play 까지 자동** 수행한다(Isaac 안에서 손댈 필요 없음). 타임라인이 흐르고
+`/clock` 이 발행되면 성공.
+
+- 수동으로 하고 싶으면: `CAPSTONE_AUTOPLAY=0 ./run_isaac.sh` (스테이지만 열림) → Script
+  Editor 에서 `amr_navigation/isaac_lift_bridge.py` 실행 → Play/Stop/Play.
+
+> ⚠️ `isaac_lift_bridge.py` 를 수정했으면 다시 붙여야 반영된다. 자동모드는 `./run_isaac.sh`
+> 재실행(Stop→재실행→Play 자동), 수동모드는 Isaac 에서 Stop → 브리지 재실행 → Play.
+> **반복 실험의 reset(teleport/팔레트 복원)은 이 브리지에 의존**하므로 최신 브리지가 붙어
+> 있어야 한다.
+
+### Terminal 2: Nav2 + RViz (2 AMR)
 
 ```bash
-source /home/nsl/Capstone-version4_complete/use_v4_env.sh
-ros2 launch amr_navigation amr_navigation.launch.py
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
+cd ~/Capstone-Capstone_version4_2
+./run_nav2.sh
 ```
 
-### Terminal 4: Optional Log Check
+`/clock` 이 뜰 때까지 대기 후 공유 오버레이의 `multiple_robot_iw_hub_navigation.launch.py`
+로 두 AMR(`iw_hub_ros` + `iw_hub_ros_01`) Nav2 + RViz 를 띄운다.
+
+### Terminal 3: Planner (실행 모드 선택)
+
+`run_planner.sh` 는 Nav2(`bt_navigator`)를 기다렸다가 플래너를 실행한다.
+
+**(A) 협업 단일/다중 주문 (실험1·실험2):**
+```bash
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
+cd ~/Capstone-Capstone_version4_2
+./run_planner.sh
+# 또는 직접:  ros2 launch amr_navigation amr_navigation.launch.py
+```
+처리할 주문은 **`amr_navigation/config/PalletBin_Order` 파일**로 정한다(한 줄에 한 주문,
+빈 줄·`#` 주석 무시, 콤마 구분 허용). 1개면 단일주문, 여러 개면 두 AMR이 협업 큐로 순차 처리:
+```text
+# amr_navigation/config/PalletBin_Order
+PalletBin_B_02
+PalletBin_H_02          # 여러 줄 추가 시 다중주문
+```
+- 처리 순서는 우선순위 정렬(`sort_orders_by_priority`, 예 E_02 > B_02)로 재정렬된다.
+- 배달 완료된 target 팔레트만 `pallet_delete` 로 시각적으로 사라진다. 큐 안 모든 target 은 시작 시 노란색 highlight.
+- 파일이 비었거나 없으면 `pallet_rules.yaml` 의 `target_pallet`(단수) 단일 주문으로 fallback.
+- 파일 편집은 재빌드 불필요 — 플래너만 재시작.
+
+**(B) 반복 실험 — 같은 주문세트 N회 자동:**
+```bash
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
+cd ~/Capstone-Capstone_version4_2
+REPEAT_COUNT=3 ./run_planner.sh
+# 또는 직접:  ros2 launch amr_navigation amr_navigation.launch.py repeat_count:=3
+```
+`repeat_count:=N` 회 무인 반복. 매 회차 두 AMR이 협업 미션을 완료
+(`result/latest_result.json` status=`completed` = 두 AMR 모두 idle)하면
+coordinator(`experiment_runner`)가 브리지에 `reset_cmd` 를 보내 로봇을 초기위치로
+teleport + 팔레트 위치·가시성 복원 + lift 0 한 뒤, 초기측위(AMCL) 재발행 →
+`/experiment/trial_seq` 로 플래너 재plan. 결과는 `result/trial_<i>.json` +
+`result/summary.json`(평균/표준편차). `repeat_count:=1`(기본)=1회.
+
+### Terminal 4: Log (선택)
 
 ```bash
-tail -f /home/nsl/Capstone-version4_complete/iw_hub_ros_log
+tail -f $CAPSTONE_ROOT/iw_hub_ros_log        # AMR1
+tail -f $CAPSTONE_ROOT/iw_hub_ros_01_log     # AMR2
 ```
 
 ## Rebuild Guide
 
-Only the dedicated overlay in this folder needs to be rebuilt. Never rebuild
-`amr_multi_ws` or `amr_one_ws` for this project.
+플래너/브리지/runner 등 **Python 코드**를 수정하면 `jazzy_ws` 오버레이에서 재빌드:
 
 ```bash
-source /home/nsl/Capstone-version4_complete/use_v4_env.sh
-cd /home/nsl/Capstone-version4_complete/colcon_ws
-colcon build --packages-select amr_navigation --symlink-install
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
+cd ~/IsaacSim-ros_workspaces/jazzy_ws
+colcon build --packages-select amr_navigation iw_hub_navigation --symlink-install
+source install/local_setup.bash
 ```
 
-YAML changes (e.g. `pallet_rules.yaml`) do NOT require a rebuild — they are
-loaded at planner launch time.
+- `pallet_rules.yaml` **YAML-only** 변경은 재빌드 불필요(launch 시 로드) — 플래너만 재시작.
+- `isaac_lift_bridge.py` 변경은 재빌드가 아니라 **Isaac 재실행**(`./run_isaac.sh` 재실행 또는 Script Editor 재실행)으로 반영.
 
-Mission state 세분화 (총 17곳):
+## Logs and Results
 
-AMR1: MOVE_TO_PRE_DOCK → DIGGING → LIFTING_UP → TRANSPORTING → ALIGNING_TO_STAY → MOVING_TO_STAY → WAIT → MOVE_TO_RELOCATION → RELOCATING → LOWERING → RETURNING → MOVING_HOME → COMPLETED
+- `iw_hub_ros_log` / `iw_hub_ros_01_log` — per-robot planner/runtime log (`$CAPSTONE_ROOT`)
+- `isaac_lift_bridge_log` — Isaac lift bridge log
+- `result/latest_result.{md,json}` — 최신 협업 미션 결과(status, total_processing_time_sec, amr1/amr2·주문별 KPI)
+- `result/trial_<i>.json` — 반복 실험 회차별 결과
+- `result/summary.json` — 반복 실험 집계(평균/표준편차)
 
-AMR2: WAIT_DELAYED_START → MOVE_TO_PRE_DOCK → APPROACHING_GATE → WAIT_AT_GATE → MOVE_TO_PRE_DOCK → DIGGING → LIFTING_UP → TRANSPORTING → MOVING_TO_PACKING → COMPLETED
+IPC files (`$CAPSTONE_LIFT_DIR`): `lift_cmd.json`, `lift_state.json`, `target_visual.json`,
+`pallet_delete.json`, `reset_cmd.json`/`reset_state.json`(반복 실험).
 
+## Current Mission Flow (협업 2 AMR)
+
+Mission state 세분화:
+
+- **AMR1**: `MOVE_TO_PRE_DOCK` → `DIGGING` → `LIFTING_UP` → `TRANSPORTING` → `ALIGNING_TO_STAY` → `MOVING_TO_STAY` → `WAIT` → `MOVE_TO_RELOCATION` → `RELOCATING` → `LOWERING` → `RETURNING` → `MOVING_HOME` → `COMPLETED`
+- **AMR2**: `WAIT_DELAYED_START` → `MOVE_TO_PRE_DOCK` → `APPROACHING_GATE` → `WAIT_AT_GATE` → `MOVE_TO_PRE_DOCK` → `DIGGING` → `LIFTING_UP` → `TRANSPORTING` → `MOVING_TO_PACKING` → `COMPLETED`
+
+다중주문에서 AMR1은 RELOCATING 후 pre_dock 도착 시 큐에 다음 주문이 있으면 Nav2로 다음
+blocker pre_dock 이동(DIGGING 재시작), AMR2는 PackingStation 도착 시
+`MOVING_TO_PACKING → PACKING_FINALIZING → PACKING_LIFTDOWN → PACKING_TURN_180 → (다음 주문 Nav2 또는 COMPLETED)`.
+협업이라 PackingStation 은 하나(`/Root/PackingStation_01`)만 쓴다(AMR2 배달 전용, AMR1 은
+relocation 이라 배달지 충돌 없음).
+
+## Notes
+
+- 항상 이 폴더의 `use_v4_env.sh` 를 source 한 뒤 빌드/실행한다. ROS domain 0 에서 다른 레포
+  (`Capstone_One_AMR`)와 플래너를 동시에 섞지 말 것.
+- 두 번째 Isaac 인스턴스를 살아있는 인스턴스 위에 띄우면 GPU/sim 컨텍스트 충돌로 segfault
+  → `run_isaac.sh`/`run_all.sh` 는 시작 시 기존 Isaac 을 정리한다(`CAPSTONE_NO_CLEAN=1` 로 skip).
+- 스테이지(`Capston_Map01_RE.usd`)에 `/clock`(ROS2 Publish Clock) Action Graph 노드가 있어야
+  Nav2 costmap 이 뜬다.
 
 ## Version History
 
@@ -177,3 +253,8 @@ AMR2: WAIT_DELAYED_START → MOVE_TO_PRE_DOCK → APPROACHING_GATE → WAIT_AT_G
   - 수정사항: 제자리 회전속도 높임 (최소 0.3 -> 0.4)
   - lift driver 값 상승 (100000 -> 200000)
   - AMR2 출발 지연 변경 (10초 -> 20초)
+
+- 반복 실험 이식(One_AMR 방식): 브리지 reset IPC(teleport + 팔레트 위치·가시성 복원 + lift 0),
+  플래너 `/experiment/trial_seq` 재plan 트리거, `experiment_runner` coordinator,
+  `repeat_count` launch arg / `REPEAT_COUNT` env. 협업이라 `result/latest_result.json` 단일
+  파일 status=`completed` 로 완료 감지. PackingStation 은 `/Root/PackingStation_01` 단일.

@@ -7,7 +7,7 @@ import os
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.node import Node
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Int32
 
 from amr_navigation.capstone_logic import (
     NAV2_NAMESPACE_BY_ROBOT,
@@ -17,6 +17,7 @@ from amr_navigation.capstone_logic import (
     PreDockProcessResult,
     blocker_name_from_target,
     load_named_prim_pose,
+    load_order_list,
     load_robot_specs,
     load_top_level_pallets,
     pre_dock_process_from_pair,
@@ -25,15 +26,32 @@ from amr_navigation.capstone_logic import (
 )
 
 
+def _env_path(env_var: str, default: str) -> str:
+    """Expand a path from an env var, falling back to a portable default."""
+    value = os.environ.get(env_var)
+    return os.path.expanduser(value if value else default)
+
+
+# Lift IPC json files are shared with isaac_lift_bridge.py, which runs inside
+# Isaac Sim (no ROS/ament). Both sides resolve them from $CAPSTONE_LIFT_DIR.
+_LIFT_CONFIG_DIR = _env_path(
+    "CAPSTONE_LIFT_DIR",
+    "~/IsaacSim-ros_workspaces/jazzy_ws/src/capstone/amr_navigation/config",
+)
+_CAPSTONE_ROOT = _env_path("CAPSTONE_ROOT", "~/Capstone-Capstone_version4_2")
+
+
 class CapstoneTaskPlanner(Node):
     def __init__(self) -> None:
         super().__init__("capstone_task_planner")
 
         self.declare_parameter("target_pallet", "PalletBin_B_02")
-        self.declare_parameter("target_pallets", [""])
+        # 주문 소스 = PalletBin_Order 파일(launch 가 경로 주입). 비었거나 없으면 단일
+        # target_pallet fallback. 처리 순서는 sort_orders_by_priority(우선순위) 유지.
+        self.declare_parameter("order_file", "")
         self.declare_parameter(
             "pallet_delete_cmd_file",
-            "/home/nsl/Capstone-version4_complete/amr_navigation/config/pallet_delete.json",
+            os.path.join(_LIFT_CONFIG_DIR, "pallet_delete.json"),
         )
         self.declare_parameter("amr2_packing_post_delete_wait_sec", 0.5)
         self.declare_parameter("amr2_packing_turn_target_offset_rad", math.pi)
@@ -150,6 +168,10 @@ class CapstoneTaskPlanner(Node):
         )
         # lift_align 전용 breakaway 속도 상승 ramp (다른 phase는 in_place_breakaway_ramp_sec).
         self.declare_parameter("in_place_breakaway_lift_align_ramp_sec", 3.0)
+        # lift_align 전용 cruise 각속도: stiction 돌파(breakaway) 이후의 정렬 회전 속도를
+        # 이 값으로 캡한다. 6초에 20도(=0.349rad) → 0.0582 rad/s. lift_up 직전(unloaded)과
+        # lift_down 직전(loaded) 양쪽 lift_align 에 모두 적용. 초기 breakaway 임펄스는 유지.
+        self.declare_parameter("lift_align_cruise_angular_speed", 0.0582)
         self.declare_parameter("lift_settle_sec", 1.0)
         self.declare_parameter("lift_precheck_position_tolerance", 0.01)
         self.declare_parameter("lift_precheck_yaw_tolerance", 0.02)
@@ -183,7 +205,7 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("stay_zone_arrive_tolerance", 0.1)
         self.declare_parameter("stay_reverse_brake_distance", 0.6)
         self.declare_parameter("stay_reverse_creep_speed", 0.12)
-        self.declare_parameter("packing_station_prim", "/Root/PackingStation")
+        self.declare_parameter("packing_station_prim", "/Root/PackingStation_01")
         self.declare_parameter("packing_station_x", -9.056734933448762)
         self.declare_parameter("packing_station_y", -11.017332251450735)
         self.declare_parameter("packing_station_yaw", 0.0)
@@ -196,11 +218,11 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("lift_target_position", 0.04)
         self.declare_parameter(
             "lift_cmd_file",
-            "/home/nsl/Capstone-version4_complete/amr_navigation/config/lift_cmd.json",
+            os.path.join(_LIFT_CONFIG_DIR, "lift_cmd.json"),
         )
         self.declare_parameter(
             "lift_state_file",
-            "/home/nsl/Capstone-version4_complete/amr_navigation/config/lift_state.json",
+            os.path.join(_LIFT_CONFIG_DIR, "lift_state.json"),
         )
         self.declare_parameter("lift_state_tolerance", 0.02)
         self.declare_parameter("lift_completion_tolerance", 0.001)
@@ -212,22 +234,20 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("lift_trigger_topic_suffix", "lift_cmd")
         self.declare_parameter(
             "target_visual_cmd_file",
-            "/home/nsl/Capstone-version4_complete/amr_navigation/config/target_visual.json",
+            os.path.join(_LIFT_CONFIG_DIR, "target_visual.json"),
         )
         self.declare_parameter(
             "robot_log_dir",
-            "/home/nsl/Capstone-version4_complete",
+            _CAPSTONE_ROOT,
         )
         self.declare_parameter(
             "result_dir",
-            "/home/nsl/IsaacSim-ros_workspaces/result",
+            os.path.join(_CAPSTONE_ROOT, "result"),
         )
 
         self.target_pallet = str(self.get_parameter("target_pallet").value)
-        raw_target_pallets = self.get_parameter("target_pallets").value or []
-        if isinstance(raw_target_pallets, str):
-            raw_target_pallets = [raw_target_pallets]
-        cleaned_targets = [str(item).strip() for item in raw_target_pallets if str(item).strip()]
+        self.order_file = str(self.get_parameter("order_file").value)
+        cleaned_targets = load_order_list(self.order_file)
         if cleaned_targets:
             self.target_pallets = sort_orders_by_priority(cleaned_targets)
         else:
@@ -523,6 +543,9 @@ class CapstoneTaskPlanner(Node):
         self.in_place_breakaway_lift_align_ramp_sec = float(
             self.get_parameter("in_place_breakaway_lift_align_ramp_sec").value
         )
+        self.lift_align_cruise_angular_speed = float(
+            self.get_parameter("lift_align_cruise_angular_speed").value
+        )
         self.lift_settle_sec = float(self.get_parameter("lift_settle_sec").value)
         self.lift_precheck_position_tolerance = float(
             self.get_parameter("lift_precheck_position_tolerance").value
@@ -729,6 +752,44 @@ class CapstoneTaskPlanner(Node):
         )
         self._amcl_wait_timer = self.create_timer(1.0, self._try_start_planning)
         self._dispatch_timer = self.create_timer(2.0, self._dispatch_pending_goal)
+        # 반복 실험: coordinator 가 /experiment/trial_seq 를 올리면 미션 상태를 리셋하고
+        # 재plan 한다(브리지 teleport + 초기측위 재발행 이후).
+        self._current_trial_seq = 0
+        self._trial_seq_sub = self.create_subscription(
+            Int32, "/experiment/trial_seq", self._on_trial_seq, 10
+        )
+
+    def _on_trial_seq(self, msg) -> None:
+        """반복 실험: coordinator 가 다음 회차 seq 를 발행하면 미션을 초기화하고 재plan.
+        teleport·초기측위는 coordinator/브리지가 먼저 끝낸 상태여야 한다.
+
+        v4_2 는 협업(단일 미션)이라 타이밍/주문 metric 이 전부 _mission_state
+        ["result_metrics"] 안에 있어 _mission_state=None 으로 함께 리셋된다. 그 밖에
+        별도 인스턴스 변수(_completed_orders / _order_queue / _distance_*)만 추가로 되돌린다.
+        """
+        seq = int(msg.data)
+        if seq == self._current_trial_seq:
+            return
+        self._current_trial_seq = seq
+        self.get_logger().info(
+            "Experiment trial %d: resetting mission state and re-planning." % seq
+        )
+        self._planning_started = False
+        self._mission_state = None
+        self._docking_state = None
+        self._manual_control_namespaces = set()
+        # 협업 멀티오더 큐/완료목록 초기화(다음 회차가 전체 주문을 다시 처리하도록).
+        self._completed_orders = []
+        self._order_queue = list(self.target_pallets)
+        # 주행거리 KPI 누적도 회차마다 초기화(직전 회차 거리 이월 방지).
+        self._distance_total_by_namespace = {}
+        self._distance_last_pose_by_namespace = {}
+        # AMCL 재측위를 다시 기다리도록 카운트 초기화(teleport 후 새 위치 수렴 대기).
+        self._amcl_message_counts = {}
+        self._amcl_first_msg_times = {}
+        # 최초 plan 후 취소됐던 AMCL 대기 타이머를 재생성 → 재측위 후 _try_start_planning.
+        if self._amcl_wait_timer is None:
+            self._amcl_wait_timer = self.create_timer(1.0, self._try_start_planning)
 
     def _log_robot_inventory(self) -> None:
         for robot in self.robots.values():
@@ -5423,6 +5484,15 @@ class CapstoneTaskPlanner(Node):
                     final_min_speed_override,
                     self.lift_align_loaded_min_angular_speed,
                 )
+        if phase == "lift_align":
+            # 사용자 요청: lift 올리기/내리기 직전 정렬 회전을 6초에 20도(=0.0582 rad/s)
+            # 수준의 느린 cruise 로 통일. 위쪽 branch 들이 세팅한 일반 floor(0.14/0.10 등)와
+            # loaded/unloaded max 를 cruise 로 눌러 덮어써서 실제 cmd 가 cruise 를 넘지 않게 한다.
+            # (초기 stiction 돌파 boost 는 breakaway 단계에서 별도 유지된다.)
+            cruise = self.lift_align_cruise_angular_speed
+            effective_max_speed = cruise
+            min_speed_override = min(min_speed_override, cruise)
+            final_min_speed_override = min(final_min_speed_override, cruise)
         angular_z = self._compute_braked_angular_z(
             yaw_error=yaw_error,
             gain=gain,
@@ -5724,9 +5794,12 @@ class CapstoneTaskPlanner(Node):
             if scale_window > 0.0:
                 error_scale = min(1.0, abs(yaw_error) / scale_window)
                 boost_floor = self.in_place_breakaway_moving_floor * error_scale
-            # pre_turn_forward / lift_align: post-breakthrough 하드 cap 적용.
-            # 0.45 (unloaded) / 0.5 (loaded). 사용자 요청대로 더 강한 cmd 불허.
-            if phase in ("pre_turn_forward", "lift_align"):
+            # lift_align: stiction 돌파 후 cruise(6초/20도 = 0.0582 rad/s)로 캡.
+            # (아래 boost_floor 는 line 5772 에서 boost_ceiling 으로 clamp 되므로 cruise 로 눌린다.)
+            if phase == "lift_align":
+                boost_ceiling = self.lift_align_cruise_angular_speed
+            # pre_turn_forward: post-breakthrough 하드 cap 유지 (0.45/0.5). 더 강한 cmd 불허.
+            elif phase == "pre_turn_forward":
                 if carrying_load:
                     boost_ceiling = (
                         self.in_place_breakaway_post_breakthrough_ceiling_loaded

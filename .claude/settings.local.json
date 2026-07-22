@@ -1,15 +1,27 @@
 {
   "permissions": {
     "allow": [
-      "Read(//home/nsl/.claude/projects/**)",
+      "Read(//home/imseok/.claude/projects/**)",
       "Bash(python3 -c \"import ast; ast.parse\\(open\\('amr_navigation/amr_navigation/capstone_task_planner.py'\\).read\\(\\)\\); print\\('syntax OK'\\)\")",
-      "Read(//home/nsl/**)",
-      "Bash(python3 -c \"import ast; ast.parse\\(open\\('/home/nsl/Capston_workspace/amr_navigation/amr_navigation/capstone_task_planner.py'\\).read\\(\\)\\); print\\('syntax OK'\\)\")"
+      "Bash(bash -n run_all.sh)",
+      "Bash(chmod +x stop_all.sh)",
+      "Bash(bash -n stop_all.sh)",
+      "Bash(ps -eo pid,pcpu,pmem,etime,comm,args)",
+      "Bash(ps -eo pid,pcpu,pmem,comm --sort=-pcpu)",
+      "Bash(lscpu)",
+      "Bash(sudo -n dmidecode -t memory)",
+      "Bash(lspci)",
+      "Bash(nvidia-smi)",
+      "Bash(lsblk -d -o NAME,SIZE,MODEL)",
+      "Bash(lsb_release -a)",
+      "Bash(gh auth *)",
+      "Bash(git config *)",
+      "Bash(git --version)"
     ],
     "additionalDirectories": [
-      "/home/nsl/IsaacSim-ros_workspaces/humble_ws/src/navigation/iw_hub_navigation/rviz2",
-      "/home/nsl/IsaacSim-ros_workspaces/humble_ws/install/iw_hub_navigation/share/iw_hub_navigation/rviz2",
-      "/home/nsl/IsaacSim-ros_workspaces/humble_ws/src/navigation/iw_hub_navigation/params"
+      "/home/imseok/IsaacSim-ros_workspaces/jazzy_ws/src/navigation/iw_hub_navigation/rviz2",
+      "/home/imseok/IsaacSim-ros_workspaces/jazzy_ws/install/iw_hub_navigation/share/iw_hub_navigation/rviz2",
+      "/home/imseok/IsaacSim-ros_workspaces/jazzy_ws/src/navigation/iw_hub_navigation/params"
     ]
   }
 }
