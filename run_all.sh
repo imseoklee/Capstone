@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # One-shot launcher: opens Isaac Sim, Nav2+RViz, and the planner in 3 tabs of a
-# single gnome-terminal window. Fully automatic — NO manual clicks anywhere.
+# single gnome-terminal window.
+#
+# ⚠️ Isaac 은 One_AMR 방식(수동 Play)이다. Isaac 탭은 스테이지를 열기만 하므로, 사람이
+#    직접: 스테이지 열기 -> Script Editor 에서 isaac_lift_bridge.py 실행 -> Play 를 눌러야
+#    한다(자동 Play/Stop/Play 폐기 — static TF latch 누락 방지). Play 전까지 /clock 이
+#    안 나오므로 아래 Nav2/Planner 탭은 자동으로 대기한다.
 #
 # Ordering is self-correcting (not fixed sleeps):
-#   - Isaac tab auto-opens the stage, runs isaac_lift_bridge.py, Play/Stop/Play.
+#   - Isaac tab: 스테이지 열림 -> (사람이 bridge 실행 + Play)
 #   - Nav2 tab waits for Isaac's /clock (i.e. it is Playing) before launching.
 #   - Planner tab waits for Nav2's bt_navigator nodes before launching.
 # So each tab simply waits as long as the one before it needs.

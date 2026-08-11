@@ -16,7 +16,17 @@
       "Bash(lsb_release -a)",
       "Bash(gh auth *)",
       "Bash(git config *)",
-      "Bash(git --version)"
+      "Bash(git --version)",
+      "Bash(cd /home/imseok/.claude/projects/-home-imseok-Capstone-Capstone-version4-2/memory)",
+      "Bash(grep -q \"deferred-use-sim-time\" MEMORY.md)",
+      "Bash(echo \"- [보류: use_sim_time 도입]\\(deferred-use-sim-time.md\\) — KPI 를 시뮬 시간으로. 카메라/RTF 비교 끝나면 재개\")",
+      "Bash(cat MEMORY.md)",
+      "Bash(echo)",
+      "Bash(echo \"=== PackingStation 처리 순서 \\(실측 로그\\) ===\")",
+      "Read(//home/imseok/Capstone-Capston_Workspace_One_AMR/**)",
+      "Bash(python3 *)",
+      "Bash(python3 -c ' *)",
+      "Bash(ps -eo pid,ppid,etime,cmd)"
     ],
     "additionalDirectories": [
       "/home/imseok/IsaacSim-ros_workspaces/jazzy_ws/src/navigation/iw_hub_navigation/rviz2",

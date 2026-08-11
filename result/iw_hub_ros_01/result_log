@@ -1,0 +1,14 @@
+# Result Log
+# 이동 시간: AMR1 MOVE 시작 -> AMR1 첫 shared pre_dock 도착
+# DIGGING 시간: AMR1 DIGGING 시작 -> AMR1 blocker_pallet_wait_pose 도착
+# RELOCATE 시간: AMR1 MOVE_TO_RELOCATION 시작 -> AMR1 blocker pallet 재배치 완료
+# 전체 시간: AMR1 MOVE 시작 -> AMR1 초기 위치 복귀 완료
+[     0.000] [INFO] Result tracking log initialized.
+[    50.000] [INFO] Result metric recorded: state_MOVE_TO_PRE_DOCK at 50.000 (Mission state entered: MOVE_TO_PRE_DOCK (AMR1 is assigned to the shared blocker pre_dock and will move there.))
+[    50.000] [INFO] Result metric recorded: amr1_move_start_time at 50.000 (AMR1 Nav2 goal toward the shared pre_dock was sent.)
+[    71.000] [INFO] Result metric recorded: state_DIGGING at 71.000 (Mission state entered: DIGGING (This AMR reached the shared pre_dock and is starting its rotate-forward-lift digging flow.))
+[    71.000] [INFO] Result metric recorded: amr1_first_pre_dock_arrival_time at 71.000 (AMR1 switched from Nav2 pre_dock travel to manual docking at the shared pre_dock.)
+[    71.000] [INFO] Result metric recorded: amr1_digging_start_time at 71.000 (AMR1 entered DIGGING at the shared pre_dock.)
+[    83.200] [INFO] Result metric recorded: state_LIFTING_UP at 83.200 (Mission state entered: LIFTING_UP (Lift was commanded upward and the pallet is being picked while the AMR prepares to reverse.))
+[   118.200] [INFO] Result metric recorded: state_TRANSPORTING at 118.200 (Mission state entered: TRANSPORTING (Lift verify failed; reversing to clear the slot regardless.))
+[   124.300] [INFO] Result metric recorded: state_ALIGNING_TO_BLOCKER_WAIT at 124.300 (Mission state entered: ALIGNING_TO_BLOCKER_WAIT (AMR1 returned to the shared pre_dock with the lifted blocker pallet and is rotating to face blocker_pallet_wait_pose.))

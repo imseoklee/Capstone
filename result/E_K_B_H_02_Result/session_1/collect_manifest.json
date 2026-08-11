@@ -1,0 +1,38 @@
+{
+  "label": "E_K_B_H_02",
+  "source_result_dir": "/home/imseok/Capstone-Capstone_version4_2/result",
+  "trials": [
+    {
+      "source": "trial_1.json",
+      "stored": "trial_1.json"
+    },
+    {
+      "source": "trial_2.json",
+      "stored": "trial_2.json"
+    },
+    {
+      "source": "trial_3.json",
+      "stored": "trial_3.json"
+    },
+    {
+      "source": "trial_4.json",
+      "stored": "trial_4.json"
+    },
+    {
+      "source": "trial_6.json",
+      "stored": "trial_5.json"
+    },
+    {
+      "source": "trial_7.json",
+      "stored": "trial_6.json"
+    },
+    {
+      "source": "trial_9.json",
+      "stored": "trial_7.json"
+    },
+    {
+      "source": "trial_10.json",
+      "stored": "trial_8.json"
+    }
+  ]
+}

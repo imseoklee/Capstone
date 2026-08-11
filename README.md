@@ -43,7 +43,7 @@ Target environment: **ROS 2 Jazzy**. 머신별 경로는 `use_v4_env.sh` 가 세
 - `occupancy_map/` — map / robot·pallet structure files
 - `amr_navigation/` — planner, launch, config, Isaac lift bridge, experiment_runner
 - `environment/` — Isaac Sim USD files (`environment/usd/Capston_Map01_RE.usd`)
-- `tools/` — Isaac 자동시작 Kit 스크립트(`autostart.py`, `open_stage.py`)
+- `tools/` — Isaac Kit 스크립트(`open_stage.py`; `autostart.py` 는 자동 Play 문제로 **폐기**, run_isaac.sh 는 이제 이를 쓰지 않음)
 - `result/` — result summary / log (반복 실험은 `trial_<i>.json` + `summary.json`)
 
 ## First-time Build
@@ -80,7 +80,10 @@ self-correcting(고정 sleep 아님): Nav2는 `/clock`을, Planner는 Nav2의 `b
 source ~/Capstone-Capstone_version4_2/use_v4_env.sh
 ```
 
-### Terminal 1: Isaac Sim (완전 자동)
+### Terminal 1: Isaac Sim (GUI · 수동 Play)
+
+> 더 빠르게 돌리려면 [Headless 실행](#headless-실행-rtf-136배) 을 볼 것 — RTF 0.317 → 0.431.
+> **Terminal 2·3 은 GUI 든 headless 든 완전히 동일하다.** Terminal 1 만 바뀐다.
 
 ```bash
 source ~/Capstone-Capstone_version4_2/use_v4_env.sh
@@ -88,28 +91,43 @@ cd ~/Capstone-Capstone_version4_2
 ./run_isaac.sh
 ```
 
-`run_isaac.sh` 는 `tools/autostart.py` 로 **스테이지 로드 + `isaac_lift_bridge.py` 실행 +
-Play/Stop/Play 까지 자동** 수행한다(Isaac 안에서 손댈 필요 없음). 타임라인이 흐르고
-`/clock` 이 발행되면 성공.
+`run_isaac.sh` 는 Isaac Sim 을 ROS 2 브리지와 함께 **열기만** 한다(자동 Play 없음).
+Isaac 이 뜨면 One_AMR 과 동일하게 손으로:
 
-- 수동으로 하고 싶으면: `CAPSTONE_AUTOPLAY=0 ./run_isaac.sh` (스테이지만 열림) → Script
-  Editor 에서 `amr_navigation/isaac_lift_bridge.py` 실행 → Play/Stop/Play.
+1. 스테이지 열기: `environment/usd/Capston_Map01_RE.usd`
+2. Script Editor 에서 아래 한 줄을 붙여넣고 실행(lift bridge):
 
-> ⚠️ `isaac_lift_bridge.py` 를 수정했으면 다시 붙여야 반영된다. 자동모드는 `./run_isaac.sh`
-> 재실행(Stop→재실행→Play 자동), 수동모드는 Isaac 에서 Stop → 브리지 재실행 → Play.
-> **반복 실험의 reset(teleport/팔레트 복원)은 이 브리지에 의존**하므로 최신 브리지가 붙어
-> 있어야 한다.
+   ```python
+   exec(open("/home/imseok/Capstone-Capstone_version4_2/amr_navigation/isaac_lift_bridge.py").read())
+   ```
 
-### Terminal 2: Nav2 + RViz (2 AMR)
+3. **Play** 를 누른다. 타임라인이 흐르고 `/clock` 이 발행되면 성공.
+
+> ℹ️ 자동 Play/Stop/Play(`tools/autostart.py`) 설계는 폐기했다. 자동 Play 가 stage/ROS2
+> 컨텍스트가 완전히 로드되기 전에 나가면서 **로봇 1의 static TF(`tf_static`, latched)가
+> Play 시 한 번만 발행되는 것을 놓쳐** AMCL 이 `map` 프레임을 못 잡는 문제가 있었다. 모든 게
+> 로드된 뒤 사람이 Play 를 누르면 static TF 가 깔끔하게 latch 된다.
+
+> ⚠️ `isaac_lift_bridge.py` 를 수정했으면 Isaac 에서 Stop → 위 한 줄 재실행 → Play 로 다시
+> 붙여야 반영된다. **반복 실험의 reset(teleport/팔레트 복원)은 이 브리지에 의존**하므로 최신
+> 브리지가 붙어 있어야 한다.
+
+### Terminal 2: Nav2 (2 AMR)
 
 ```bash
 source ~/Capstone-Capstone_version4_2/use_v4_env.sh
 cd ~/Capstone-Capstone_version4_2
-./run_nav2.sh
+./run_nav2.sh                          # RViz 없음 (기본)
+CAPSTONE_USE_RVIZ=True ./run_nav2.sh   # RViz 켜기 (costmap 눈으로 확인할 때)
 ```
 
 `/clock` 이 뜰 때까지 대기 후 공유 오버레이의 `multiple_robot_iw_hub_navigation.launch.py`
-로 두 AMR(`iw_hub_ros` + `iw_hub_ros_01`) Nav2 + RViz 를 띄운다.
+로 두 AMR(`iw_hub_ros` + `iw_hub_ros_01`) Nav2 를 띄운다.
+
+RViz 는 순수 구독자라 꺼도 라이다·costmap·회피는 전부 그대로 동작한다. 다만 RTF 기여는
+작다(실측 0.308 → 0.317). 진단이 필요할 때만 켜면 된다.
+
+**이 터미널은 Isaac 이 GUI 든 headless 든 완전히 동일하다.**
 
 ### Terminal 3: Planner (실행 모드 선택)
 
@@ -129,7 +147,7 @@ cd ~/Capstone-Capstone_version4_2
 PalletBin_B_02
 PalletBin_H_02          # 여러 줄 추가 시 다중주문
 ```
-- 처리 순서는 우선순위 정렬(`sort_orders_by_priority`, 예 E_02 > B_02)로 재정렬된다.
+- 처리 순서는 이 파일에 적힌 순서 그대로(FIFO). 맨 윗줄이 첫 주문 — 재정렬하지 않는다.
 - 배달 완료된 target 팔레트만 `pallet_delete` 로 시각적으로 사라진다. 큐 안 모든 target 은 시작 시 노란색 highlight.
 - 파일이 비었거나 없으면 `pallet_rules.yaml` 의 `target_pallet`(단수) 단일 주문으로 fallback.
 - 파일 편집은 재빌드 불필요 — 플래너만 재시작.
@@ -154,6 +172,108 @@ teleport + 팔레트 위치·가시성 복원 + lift 0 한 뒤, 초기측위(AMC
 tail -f $CAPSTONE_ROOT/iw_hub_ros_log        # AMR1
 tail -f $CAPSTONE_ROOT/iw_hub_ros_01_log     # AMR2
 ```
+
+## Headless 실행 (RTF ~1.36배)
+
+뷰포트 렌더가 최대 병목이다(실측: `Render Async` 스레드 1개가 99.3% 포화). 창을 없애면
+그 스레드가 조립할 드로우콜이 사라져 시뮬이 빨라진다. RTX 라이다는 오프스크린 렌더를
+계속 쓰므로 **정상 동작한다** — `headless=True` 는 "창 없음"이지 "렌더 없음"이 아니다.
+
+| 조건 | RTF | 라이다 |
+|---|---|---|
+| GUI + RViz ON | 0.308 | 3.0 Hz |
+| GUI + RViz OFF | 0.317 | 3.0 Hz |
+| GUI + render scale 25% | 0.299 | 3.0 Hz |
+| **headless** | **0.431** | **4.1 Hz** |
+
+`render scale` 을 낮춰도 효과가 없는 이유: 그건 GPU 픽셀 처리량만 줄이고, 병목인
+드로우콜 조립(CPU)은 그대로이기 때문이다.
+
+### Terminal 1 (headless)
+
+```bash
+cd ~/Capstone-Capstone_version4_2
+./run_isaac_headless.sh                        # 창 없이
+CAPSTONE_HEADLESS=0 ./run_isaac_headless.sh    # 같은 자동화 순서를 창 띄우고 (디버그용)
+```
+
+GUI 방식에서 사람이 하던 세 가지(스테이지 열기 → Script Editor 에서 브리지 실행 → Play)를
+`run_isaac_headless.py` 가 순서대로 수행한다. **브리지 코드는 수정하지 않았다** — 표준
+Isaac 런타임 API 만 쓰므로 standalone 에서도 그대로 동작한다.
+
+### Terminal 2 (Nav2) — GUI 방식과 동일
+
+```bash
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
+cd ~/Capstone-Capstone_version4_2
+./run_nav2.sh                          # RViz 없음 (기본)
+CAPSTONE_USE_RVIZ=True ./run_nav2.sh   # RViz 켜기
+```
+
+`/clock` 이 뜰 때까지 스스로 기다리므로 Terminal 1 이 headless 여도 그대로 쓴다.
+
+### Terminal 3 (Planner) — GUI 방식과 동일
+
+```bash
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
+cd ~/Capstone-Capstone_version4_2
+./run_planner.sh                # 1회
+REPEAT_COUNT=3 ./run_planner.sh # 3회 무인 반복
+```
+
+`bt_navigator` 2개가 뜰 때까지 스스로 기다린다.
+
+### Terminal 4 (Log, 선택)
+
+```bash
+tail -f $CAPSTONE_ROOT/iw_hub_ros_log        # AMR1
+tail -f $CAPSTONE_ROOT/iw_hub_ros_01_log     # AMR2
+tail -f $CAPSTONE_ROOT/isaac_lift_bridge_log # 리프트/삭제/리셋 브리지
+```
+
+> **Terminal 2·3·4 는 GUI 방식과 완전히 동일하다. Terminal 1 만 바뀐다.**
+
+### 순서가 중요한 두 지점
+
+**① Play 는 맨 마지막에.** 스테이지/ROS2 컨텍스트 로드보다 Play 가 먼저 나가면
+static TF(`tf_static`, transient_local/latched)가 Play 시 한 번만 발행되는 것을 놓쳐
+**AMCL 이 `map→odom` 을 영영 못 잡는다.** 그래서 확장 → 스테이지 → 브리지를 모두 끝낸 뒤
+Play 하고, 120 프레임을 더 돌려 latch 를 확실히 한다.
+
+**② Play *이후* 브리지를 한 번 더 실행한다.** `dynamic_control` 의 articulation 핸들은
+PhysX 초기화(=Play) 이후에만 유효하다. Play 전에만 잡으면 이렇게 실패한다:
+
+```
+[ERROR] Articulation not found: /iw_hub_ROS   (prim valid=True)
+[WARN]  Lift verify timeout ... current=0.0000
+```
+
+이 상태로도 **미션은 끝까지 진행된다** — 두 AMR 이 팔레트를 들지 않은 채 상태 전이만
+하며 완주한다(실측). 로그만 보면 정상으로 보이므로 특히 위험하다. 브리지에 단일 인스턴스
+가드가 있어 재실행은 안전하다.
+
+### 기동 확인 (필수)
+
+```bash
+source ~/Capstone-Capstone_version4_2/use_v4_env.sh
+ros2 topic hz /clock                              # ~25 Hz
+ros2 topic hz /iw_hub_ros/front_2d_lidar/scan     # ~4 Hz — 없으면 렌더 파이프라인 문제
+ros2 topic hz /iw_hub_ros_01/amcl_pose            # Nav2 기동 후. 없으면 static TF latch 실패
+grep -i articulation $CAPSTONE_ROOT/isaac_lift_bridge_log | tail   # ERROR 없어야 함
+```
+
+**라이다나 `amcl_pose` 가 안 나오면 거기서 멈출 것.** 그대로 두면 위 ②처럼 빈 포크로
+미션을 완주해 결과가 통째로 무효가 된다.
+
+### 문제 해결
+
+| 증상 | 조치 |
+|---|---|
+| `amcl_pose` 무발행 | `run_isaac_headless.py` 의 `pump(120, "post-play static TF latch")` → 300 |
+| 스테이지 로드 안 끝남 | 같은 파일 `range(6000)` 을 늘린다 |
+| `Articulation not found` 가 Play 후에도 남음 | `pump(60, "post-play bridge re-init")` 를 늘린다 |
+| `isaacsim` 모듈 없음 | 반드시 `~/isaacsim/python.sh` 로 실행 |
+| `Could not import rclpy` 경고 | **무해**. Isaac 번들 Python 이 시스템 rclpy 를 못 읽는 것. ROS2 브리지는 자체 C++ 구현 사용 |
 
 ## Rebuild Guide
 
@@ -207,7 +327,7 @@ relocation 이라 배달지 충돌 없음).
 - version 4
   - **다중 주문 큐 처리**
     - `target_pallets` 리스트 파라미터 신설 (기존 `target_pallet` 단일 호환). 리스트가 비어 있으면 기존 단일 동작.
-    - 우선순위 정렬 함수화: `sort_orders_by_priority(orders)` (알파벳·숫자 desc, 예: `E_02 > B_02`)
+    - ~~우선순위 정렬 함수화: `sort_orders_by_priority(orders)` (알파벳·숫자 desc, 예: `E_02 > B_02`)~~ → **철회됨**: 현재는 `PalletBin_Order` 에 적힌 순서 그대로(FIFO) 처리하며, 정렬 함수는 제거되었다.
     - 주문 큐를 미리 모두 풀어 `order_plans` 리스트로 저장하고, AMR1/AMR2 각자 인덱스로 진행
   - **AMR1 후반 동작 변경**: RELOCATING 후진 끝나서 pre_dock 도착 시
     - 큐에 다음 주문 있으면 → Nav2로 다음 주문의 `blocker_pre_dock`으로 이동 (DIGGING 재시작)

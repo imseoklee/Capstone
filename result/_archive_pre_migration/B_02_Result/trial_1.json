@@ -1,0 +1,172 @@
+{
+  "status": "completed",
+  "kpi_basis": "work_completion_excl_return",
+  "updated_ros_time_sec": 160.133,
+  "mission_start_time": 36.0,
+  "work_end_time": 139.3,
+  "mission_end_time": 160.133,
+  "total_processing_time_sec": 103.3,
+  "mean_order_processing_time_sec": 103.3,
+  "total_with_return_sec": 124.133,
+  "return_time_sec": 20.833,
+  "amr1": {
+    "namespace": "iw_hub_ros",
+    "role": "blocker_remover",
+    "idle_entry_condition": "last order LOWERING (blocker re-placed) complete",
+    "idle_start_time": 139.3,
+    "active_total_sec": 103.3,
+    "nav2_total_sec": 26.033,
+    "category_totals_sec": {
+      "이동": 15.05,
+      "대기": 0.0,
+      "재배치": 53.9,
+      "재배치 중 대기": 34.35,
+      "PackingStation 이동": 0.0,
+      "복귀": 20.833
+    },
+    "distance_total_m": 40.21
+  },
+  "amr2": {
+    "namespace": "iw_hub_ros_01",
+    "role": "target_retriever",
+    "idle_entry_condition": "last order target dropped at PackingStation",
+    "idle_start_time": 131.15,
+    "active_total_sec": 95.15,
+    "nav2_total_sec": 51.35,
+    "category_totals_sec": {
+      "이동": 19.0,
+      "대기": 19.6,
+      "재배치": 30.15,
+      "재배치 중 대기": 0.0,
+      "PackingStation 이동": 27.4,
+      "복귀": 21.067
+    },
+    "distance_total_m": 51.339
+  },
+  "orders": [
+    {
+      "target_name": "PalletBin_B_02",
+      "blocker_name": "PalletBin_B_01",
+      "amr1": {
+        "nav_to_predock_start": 36.0,
+        "nav_to_predock_end": 51.05,
+        "digging_start": 51.05,
+        "lift_up_complete": 66.8,
+        "stay_zone_arrival": 74.45,
+        "move_to_relocation_start": 108.8,
+        "relocation_dock_complete": 131.75,
+        "relocation_placed": 139.3,
+        "returning_start": 139.3,
+        "role_finished": 160.133
+      },
+      "amr2": {
+        "delay_start": 35.0,
+        "delay_end": 39.0,
+        "approaching_gate_start": 47.6,
+        "wait_at_gate_start": 58.0,
+        "resume_to_predock_start": 73.6,
+        "first_pre_dock_arrival": 73.6,
+        "digging_start": 73.6,
+        "lift_up_complete": 99.5,
+        "transport_back_complete": 103.75,
+        "packing_align_complete": 107.05,
+        "nav_to_packing_start": 107.05,
+        "packing_arrival": 131.15,
+        "packing_delete_done": 127.55,
+        "role_finished": 152.217
+      },
+      "amr1_phase_durations_sec": [
+        [
+          "이동",
+          15.050000784999995
+        ],
+        [
+          "재배치",
+          15.750000821
+        ],
+        [
+          "재배치",
+          7.650000399000007
+        ],
+        [
+          "재배치 중 대기",
+          34.350001792
+        ],
+        [
+          "재배치",
+          22.950001197000006
+        ],
+        [
+          "재배치",
+          7.550000393999994
+        ],
+        [
+          "재배치",
+          0.0
+        ],
+        [
+          "복귀",
+          20.833334418999982
+        ]
+      ],
+      "amr2_phase_durations_sec": [
+        [
+          "대기",
+          4.0000002089999995
+        ],
+        [
+          "이동",
+          8.600000448000003
+        ],
+        [
+          "이동",
+          10.400000542
+        ],
+        [
+          "대기",
+          15.600000814000005
+        ],
+        [
+          "재배치",
+          25.900001351
+        ],
+        [
+          "재배치",
+          4.250000220999993
+        ],
+        [
+          "PackingStation 이동",
+          3.300000173000001
+        ],
+        [
+          "PackingStation 이동",
+          20.500001068999993
+        ],
+        [
+          "PackingStation 이동",
+          3.60000018800001
+        ],
+        [
+          "복귀",
+          21.066667765000005
+        ]
+      ],
+      "amr1_category_totals_sec": {
+        "이동": 15.05,
+        "대기": 0.0,
+        "재배치": 53.9,
+        "재배치 중 대기": 34.35,
+        "PackingStation 이동": 0.0,
+        "복귀": 20.833
+      },
+      "amr2_category_totals_sec": {
+        "이동": 19.0,
+        "대기": 19.6,
+        "재배치": 30.15,
+        "재배치 중 대기": 0.0,
+        "PackingStation 이동": 27.4,
+        "복귀": 21.067
+      }
+    }
+  ]
+}

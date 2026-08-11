@@ -21,8 +21,8 @@ from amr_navigation.capstone_logic import (
     load_robot_specs,
     load_top_level_pallets,
     pre_dock_process_from_pair,
+    rect_clearance,
     select_closest_robot,
-    sort_orders_by_priority,
 )
 
 
@@ -47,7 +47,7 @@ class CapstoneTaskPlanner(Node):
 
         self.declare_parameter("target_pallet", "PalletBin_B_02")
         # 주문 소스 = PalletBin_Order 파일(launch 가 경로 주입). 비었거나 없으면 단일
-        # target_pallet fallback. 처리 순서는 sort_orders_by_priority(우선순위) 유지.
+        # target_pallet fallback. 처리 순서 = 파일에 적힌 순서 그대로(FIFO, 재정렬 없음).
         self.declare_parameter("order_file", "")
         self.declare_parameter(
             "pallet_delete_cmd_file",
@@ -64,9 +64,45 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("pre_dock_distance", 2.0)
         self.declare_parameter("pre_dock_position_handoff_tolerance", 0.1)
         self.declare_parameter("amr2_pre_dock_position_handoff_tolerance", 0.4)
+        # Nav2 는 xy_goal_tolerance(0.25 m) 안에만 들어오면 goal 성공으로 처리한다. 그래서
+        # pre_dock 에서 최대 0.25 m 어긋난 채로 수동 도킹이 시작되고, 그 오차가 dock 구간의
+        # cross-track 오차로 그대로 이어져 lift/하역 정밀도를 떨어뜨린다. Nav2 도착 후
+        # 플래너가 정확한 pre_dock 좌표까지 직접 기어가는 미세접근 단계.
+        self.declare_parameter("pre_dock_fine_approach_enabled", True)
+        self.declare_parameter("pre_dock_fine_approach_tolerance", 0.03)
+        self.declare_parameter("pre_dock_fine_approach_speed", 0.12)
+        self.declare_parameter("pre_dock_fine_approach_align_tolerance", 0.12)
+        self.declare_parameter("pre_dock_fine_approach_heading_gain", 1.2)
+        self.declare_parameter("pre_dock_fine_approach_max_angular_speed", 0.5)
+        self.declare_parameter("pre_dock_fine_approach_timeout_sec", 12.0)
         self.declare_parameter("axis_tolerance", 0.1)
         self.declare_parameter("amcl_ready_min_messages", 5)
         self.declare_parameter("amcl_ready_settle_sec", 3.0)
+        # ★ 2026-07-31: 출발 게이트에 **수렴 조건**을 추가한다.
+        # 기존 게이트는 "메시지 1개 + 3초 경과"뿐이라 AMCL 이 아직 퍼져 있어도
+        # 출발했다. 실측(리셋 후 회차): 주행 시작 시점 cov=0.255 / spread=0.51 m /
+        # particles=1873 로, 정상 주행값(cov≤0.035, spread≤0.12, 501)의 7배·4배였다.
+        # 그 상태의 평균 pose 를 믿고 Nav2 가 경로를 짜니 벽 쪽으로 붙어 이상하게
+        # 달리다가 **16.9초 뒤 수렴하고서야** 제 경로로 돌아왔다. 그 사이 팔레트를
+        # 들이받아 다음 리셋에서 되돌릴 팔레트가 4개 → 7~11개로 늘고, 그 텔레포트가
+        # 팔레트를 튀게 만드는 2차 피해까지 있었다.
+        # 0 이하이면 비활성(기존 동작).
+        self.declare_parameter("amcl_ready_max_covariance", 0.05)
+        # ★ 위 게이트는 **반드시 타임아웃이 있어야 한다**. AMCL 공분산은 로봇이
+        # 움직여야 줄어드는데(스캔 정합), 게이트가 열려야 움직인다 → 교착.
+        # 실측 사고(07-31): 정지 상태 cov 가 0.236~0.262 에서 내려오지 않아 두 로봇이
+        # 아예 출발하지 못했다. 이 시간이 지나면 경고를 남기고 그냥 출발시킨다.
+        self.declare_parameter("amcl_ready_covariance_timeout_sec", 25.0)
+        # === AMCL 발산 방어 (One_AMR 에서 이식) ===
+        # One_AMR 30회 실험 실측: AMCL 이 수치적으로 폭발해 pose 가 (118378, -1221452)
+        # 로 나왔고(맵 |좌표| 최대 11 m), 플래너가 그 값을 그대로 믿고 목표까지 100만 m 인
+        # 주행을 계속하다 멈췄다. 그 로봇은 남은 회차를 시작조차 못 해 **한 번의 발산이
+        # 실험 전체를 죽였다**(실패 6건 중 3건이 그 여파).
+        # v4_2 는 플래너가 두 로봇을 함께 관리하므로 한 대만 발산해도 미션 전체가 멈춘다.
+        self.declare_parameter("amcl_pose_guard_enabled", True)
+        self.declare_parameter("amcl_pose_max_abs_coordinate", 100.0)
+        self.declare_parameter("amcl_pose_max_covariance", 5.0)
+        self.declare_parameter("amcl_pose_guard_timeout_sec", 30.0)
         self.declare_parameter("dock_distance", 1.0)
         self.declare_parameter("dock_speed", 0.12)
         self.declare_parameter("dock_ramp_duration_sec", 1.0)
@@ -80,6 +116,17 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("stay_align_min_angular_speed", 0.6)
         self.declare_parameter("loaded_stay_align_rotation_speed_scale", 0.2)
         self.declare_parameter("loaded_stay_align_min_angular_speed", 0.1)
+        # packing_align: MAIN 이 타겟을 들고 pre_dock 까지 후진해 나온 뒤, Nav2 로 넘기기
+        # 전에 PackingStation 방향으로 제자리 회전하는 단계. 회전이 수렴하지 못해도
+        # 미션이 멈추지 않도록 타임아웃 후 그대로 Nav2 에 인계한다.
+        # 포크 양방향 삽입 허용 시 lift_align 목표를 현재 yaw 에 가까운 축(±pi)으로 스냅.
+        # One_AMR 에서 가져왔다. 전역 True 여도 docking_state 의 allow_lift_flip 플래그가
+        # 켜진 케이스에서만 동작하므로, 켜지 않으면 기존 동작과 완전히 같다.
+        self.declare_parameter("lift_align_allow_flip", True)
+        self.declare_parameter("packing_heading_align_stop_tolerance", math.radians(6.0))
+        self.declare_parameter("packing_heading_align_timeout_sec", 40.0)
+        # move_to_relocation 폭주 안전망: 시작 지점보다 이만큼 더 멀어지면 강제 정지.
+        self.declare_parameter("move_to_relocation_runaway_margin", 1.5)
         self.declare_parameter("dock_unloaded_align_heading_gain", 3.0)
         self.declare_parameter("dock_unloaded_align_max_angular_speed", 3.0)
         self.declare_parameter("dock_align_timeout_sec", 2.0)
@@ -133,6 +180,9 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("dock_axis_follow_heading_limit", math.radians(4.0))
         self.declare_parameter("dock_axis_follow_heading_gain", 0.45)
         self.declare_parameter("dock_axis_follow_max_angular_speed", 0.22)
+        # 도킹 진입 자세 재확인/재조정(start_settle 통과 후 축 기준 오차 검사).
+        self.declare_parameter("dock_entry_align_tolerance", 0.0261799388)   # 1.5°
+        self.declare_parameter("dock_entry_align_max_retries", 3)
         self.declare_parameter("dock_near_heading_gain", 0.55)
         self.declare_parameter("dock_near_max_angular_speed", 0.22)
         self.declare_parameter("dock_near_cross_track_heading_limit", 0.08)
@@ -143,6 +193,9 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("dock_heading_correction_tolerance", 0.12)
         self.declare_parameter("dock_cross_track_gain", 1.0)
         self.declare_parameter("dock_cross_track_heading_gain", 4.0)
+        # dock 횡보정 예측(lead) 시간[s]. 현재 속도·정렬오차로 lookahead 후 cross 를 추정해
+        # 진동 없이 수렴시킨다. 0 이면 기존 순수 P 와 동일(롤백).
+        self.declare_parameter("dock_cross_track_lookahead_sec", 0.0)
         self.declare_parameter("dock_cross_track_tolerance", 0.05)
         self.declare_parameter("dock_cross_track_stop_tolerance", 0.02)
         self.declare_parameter("dock_line_acquire_distance", 0.3)
@@ -172,7 +225,26 @@ class CapstoneTaskPlanner(Node):
         # 이 값으로 캡한다. 6초에 20도(=0.349rad) → 0.0582 rad/s. lift_up 직전(unloaded)과
         # lift_down 직전(loaded) 양쪽 lift_align 에 모두 적용. 초기 breakaway 임펄스는 유지.
         self.declare_parameter("lift_align_cruise_angular_speed", 0.0582)
+        # ★ One_AMR 기준 통일(2026-07-30). lift_align 을 이 상수 각속도로 직접 구동한다.
+        # breakaway/brake/floor 가 얽힌 _run_forward_in_place_rotation_step 을 우회하므로
+        # 위의 cruise 캡 경로는 lift_align 에서는 더 이상 타지 않는다(다른 phase 용으로 보존).
+        self.declare_parameter("lift_align_rotation_speed", 0.0582)
+        # lift_align 정지마찰 정체 탈출(_apply_lift_align_stall_boost).
+        # detect_sec 동안 yaw 변화가 epsilon 미만이면 각속도를 scale 배씩 올리고,
+        # 다시 돌기 시작하면 즉시 기본 속도로 되돌린다. 상한은 lift_align 전용
+        # breakaway ceiling(in_place_breakaway_lift_align_static_max_angular_speed).
+        # detect_sec 을 0 이하로 두면 기능 자체가 꺼진다(기존 상수속도 그대로).
+        self.declare_parameter("lift_align_stall_detect_sec", 1.0)
+        self.declare_parameter("lift_align_stall_yaw_epsilon", 0.0035)
+        self.declare_parameter("lift_align_stall_boost_scale", 1.5)
         self.declare_parameter("lift_settle_sec", 1.0)
+        # settle 단계에서 매 틱 target_heading 대비 '절대' yaw 오차를 재검증하는 허용치.
+        # 반드시 lift_align_completion_tolerance 보다 커야 재보정 밴드가 생겨 핑퐁을 막는다.
+        self.declare_parameter("lift_align_settle_yaw_tolerance", 0.01)
+        # 리프트 조건을 '정지 위치 유지'가 아니라 'yaw 가 이 시간 동안 변하지 않음'으로 판정.
+        self.declare_parameter("lift_stillness_confirm_sec", 2.0)
+        # 직전 틱 대비 yaw 변화량 상한 (yaw-rate ≈ 0 프록시).
+        self.declare_parameter("lift_stillness_yaw_rate_tolerance", 0.005)
         self.declare_parameter("lift_precheck_position_tolerance", 0.01)
         self.declare_parameter("lift_precheck_yaw_tolerance", 0.02)
         self.declare_parameter("reverse_arrive_tolerance", 0.08)
@@ -194,10 +266,42 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("amr2_packing_nav_min_travel_for_amr1_replace", 0.5)
         self.declare_parameter("amr1_replace_safety_stop_distance", 1.3)
         self.declare_parameter("amr1_replace_safety_resume_distance", 1.7)
+        # 귀환 goal 이 실패해도 이 거리 안이면 도착으로 인정한다. 귀환은 다음 회차 준비일
+        # 뿐이고 리셋이 어차피 teleport 하므로, 여기서 실험을 멈춰 세우면 안 된다.
+        self.declare_parameter("home_arrival_slack_distance", 1.0)
+        # 상호 근접 가드: 수동 도킹 구간은 cmd_vel 을 플래너가 직접 내보내 Nav2·costmap 을
+        # 우회하므로 costmap 이 상대를 보고 있어도 소용이 없다. footprint 직사각형 간
+        # 최단거리로 판정하고, **가까워지는 방향의 명령만** 막는다(멀어지는 명령을 막으면
+        # 양쪽이 동시에 멈춰 데드락).
+        self.declare_parameter("peer_guard_enabled", True)
+        self.declare_parameter("peer_guard_stop_clearance", 0.35)
+        self.declare_parameter("peer_guard_resume_clearance", 0.50)
+        self.declare_parameter("peer_guard_predict_horizon_sec", 0.3)
+        self.declare_parameter("peer_guard_max_angular_speed", 0.4)
+        self.declare_parameter("peer_guard_pose_timeout_sec", 2.0)
+        # 속도 연동 정지거리. 상수 0.35 m 는 reverse_speed(1.2 m/s)의 제동거리(실측
+        # 0.72 m)를 못 덮어 stay_reverse 구간에서 관통이 났다. 자세한 근거는 YAML 주석.
+        self.declare_parameter("peer_guard_brake_time_sec", 0.80)
+        self.declare_parameter("peer_guard_brake_margin", 0.15)
+        self.declare_parameter("robot_footprint_x_min", -1.25)
+        self.declare_parameter("robot_footprint_x_max", 0.40)
+        self.declare_parameter("robot_footprint_y_min", -0.40)
+        self.declare_parameter("robot_footprint_y_max", 0.40)
         self.declare_parameter("amr2_start_delay_sec", 5.0)
         self.declare_parameter("amr2_wait_distance_before_pre_dock", 2.0)
         self.declare_parameter("amr2_wait_trigger_distance", 3.0)
         self.declare_parameter("amr2_wait_precancel_margin", 0.5)
+        # SUPPORT 가 아직 pre_dock 에 도착하지 않았을 때 MAIN 이 멈춰 설 거리.
+        # 3 m 게이트는 SUPPORT 의 진입 경로 위라 먼저 가서 서면 충돌한다.
+        # far hold 는 **하나뿐**이다: SUPPORT 가 공유 pre_dock 에 도착할 때까지 MAIN 이
+        # 여기서 대기하고, 도착하면 곧장 3 m 게이트로 전진한다. 중간 정지 지점은 없다.
+        # 기본값을 YAML(8.0)과 일치시킨다 — 예전 6.0 이 남아 있으면 파라미터 파일이
+        # 전달되지 않은 실행에서만 6 m 에 서는 유령 동작이 생긴다.
+        self.declare_parameter("amr2_far_hold_distance", 8.0)
+        # MAIN 대기 지점을 원(pre_dock 에서 3 m)이 아니라 **점 하나**로 고정하기 위한 값.
+        # 근거와 부호 규약은 YAML 주석 참조.
+        self.declare_parameter("amr2_wait_side", -1)
+        self.declare_parameter("amr2_wait_arrival_tolerance", 0.20)
         self.declare_parameter("amr2_wait_manual_approach_speed", 0.08)
         self.declare_parameter("amr2_wait_manual_approach_heading_gain", 1.2)
         self.declare_parameter("amr2_wait_manual_approach_max_angular_speed", 0.35)
@@ -209,6 +313,9 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("packing_station_x", -9.056734933448762)
         self.declare_parameter("packing_station_y", -11.017332251450735)
         self.declare_parameter("packing_station_yaw", 0.0)
+        # PackingStation 도착 판정 거리(플래너 인수). Nav2 의 StoppedGoalChecker 는
+        # 고속 통과 시 "정지" 조건을 못 채워 그냥 지나치므로 여기서 직접 판정한다.
+        self.declare_parameter("packing_arrival_tolerance", 0.2)
         self.declare_parameter("packing_align_tolerance", 0.12)
         self.declare_parameter("packing_align_heading_gain", 1.6)
         self.declare_parameter("packing_align_max_angular_speed", 0.35)
@@ -227,6 +334,11 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("lift_state_tolerance", 0.02)
         self.declare_parameter("lift_completion_tolerance", 0.001)
         self.declare_parameter("lift_lower_completion_tolerance", 0.02)
+        # 하강 완료 이중 게이트(One_AMR 과 동일): 완전히 내려온 뒤 이 시간만큼 '움직임
+        # 없이' 유지돼야 완료로 본다. 포크가 아직 내려오는 중에 로봇이 움직여 팔레트를
+        # 끌지 않도록 하는 장치다.
+        self.declare_parameter("lift_lower_settle_still_sec", 1.0)
+        self.declare_parameter("lift_lower_settle_still_epsilon", 0.001)
         self.declare_parameter("lift_verify_timeout_sec", 5.0)
         self.declare_parameter("lift_timeout_reverse_min_position", 0.01)
         self.declare_parameter("lift_publish_count", 10)
@@ -249,7 +361,8 @@ class CapstoneTaskPlanner(Node):
         self.order_file = str(self.get_parameter("order_file").value)
         cleaned_targets = load_order_list(self.order_file)
         if cleaned_targets:
-            self.target_pallets = sort_orders_by_priority(cleaned_targets)
+            # 파일에 적힌 순서 그대로 처리(FIFO). 우선순위 재정렬 없음.
+            self.target_pallets = list(cleaned_targets)
         else:
             self.target_pallets = [self.target_pallet] if self.target_pallet else []
         self.pallet_delete_cmd_file = str(self.get_parameter("pallet_delete_cmd_file").value)
@@ -276,12 +389,51 @@ class CapstoneTaskPlanner(Node):
         self.amr2_pre_dock_position_handoff_tolerance = float(
             self.get_parameter("amr2_pre_dock_position_handoff_tolerance").value
         )
+        self.pre_dock_fine_approach_enabled = bool(
+            self.get_parameter("pre_dock_fine_approach_enabled").value
+        )
+        self.pre_dock_fine_approach_tolerance = float(
+            self.get_parameter("pre_dock_fine_approach_tolerance").value
+        )
+        self.pre_dock_fine_approach_speed = float(
+            self.get_parameter("pre_dock_fine_approach_speed").value
+        )
+        self.pre_dock_fine_approach_align_tolerance = float(
+            self.get_parameter("pre_dock_fine_approach_align_tolerance").value
+        )
+        self.pre_dock_fine_approach_heading_gain = float(
+            self.get_parameter("pre_dock_fine_approach_heading_gain").value
+        )
+        self.pre_dock_fine_approach_max_angular_speed = float(
+            self.get_parameter("pre_dock_fine_approach_max_angular_speed").value
+        )
+        self.pre_dock_fine_approach_timeout_sec = float(
+            self.get_parameter("pre_dock_fine_approach_timeout_sec").value
+        )
         self.axis_tolerance = float(self.get_parameter("axis_tolerance").value)
         self.amcl_ready_min_messages = int(
             self.get_parameter("amcl_ready_min_messages").value
         )
         self.amcl_ready_settle_sec = float(
             self.get_parameter("amcl_ready_settle_sec").value
+        )
+        self.amcl_ready_max_covariance = float(
+            self.get_parameter("amcl_ready_max_covariance").value
+        )
+        self.amcl_ready_covariance_timeout_sec = float(
+            self.get_parameter("amcl_ready_covariance_timeout_sec").value
+        )
+        self.amcl_pose_guard_enabled = bool(
+            self.get_parameter("amcl_pose_guard_enabled").value
+        )
+        self.amcl_pose_max_abs_coordinate = float(
+            self.get_parameter("amcl_pose_max_abs_coordinate").value
+        )
+        self.amcl_pose_max_covariance = float(
+            self.get_parameter("amcl_pose_max_covariance").value
+        )
+        self.amcl_pose_guard_timeout_sec = float(
+            self.get_parameter("amcl_pose_guard_timeout_sec").value
         )
         self.dock_distance = float(self.get_parameter("dock_distance").value)
         self.dock_speed = float(self.get_parameter("dock_speed").value)
@@ -314,6 +466,18 @@ class CapstoneTaskPlanner(Node):
         )
         self.loaded_stay_align_rotation_speed_scale = float(
             self.get_parameter("loaded_stay_align_rotation_speed_scale").value
+        )
+        self.lift_align_allow_flip = bool(
+            self.get_parameter("lift_align_allow_flip").value
+        )
+        self.packing_heading_align_stop_tolerance = float(
+            self.get_parameter("packing_heading_align_stop_tolerance").value
+        )
+        self.packing_heading_align_timeout_sec = float(
+            self.get_parameter("packing_heading_align_timeout_sec").value
+        )
+        self.move_to_relocation_runaway_margin = float(
+            self.get_parameter("move_to_relocation_runaway_margin").value
         )
         self.loaded_stay_align_min_angular_speed = float(
             self.get_parameter("loaded_stay_align_min_angular_speed").value
@@ -448,6 +612,12 @@ class CapstoneTaskPlanner(Node):
         self.dock_axis_follow_max_angular_speed = float(
             self.get_parameter("dock_axis_follow_max_angular_speed").value
         )
+        self.dock_entry_align_tolerance = float(
+            self.get_parameter("dock_entry_align_tolerance").value
+        )
+        self.dock_entry_align_max_retries = int(
+            self.get_parameter("dock_entry_align_max_retries").value
+        )
         self.dock_near_heading_gain = float(
             self.get_parameter("dock_near_heading_gain").value
         )
@@ -477,6 +647,9 @@ class CapstoneTaskPlanner(Node):
         )
         self.dock_cross_track_heading_gain = float(
             self.get_parameter("dock_cross_track_heading_gain").value
+        )
+        self.dock_cross_track_lookahead_sec = float(
+            self.get_parameter("dock_cross_track_lookahead_sec").value
         )
         self.dock_cross_track_tolerance = float(
             self.get_parameter("dock_cross_track_tolerance").value
@@ -546,7 +719,28 @@ class CapstoneTaskPlanner(Node):
         self.lift_align_cruise_angular_speed = float(
             self.get_parameter("lift_align_cruise_angular_speed").value
         )
+        self.lift_align_rotation_speed = float(
+            self.get_parameter("lift_align_rotation_speed").value
+        )
+        self.lift_align_stall_detect_sec = float(
+            self.get_parameter("lift_align_stall_detect_sec").value
+        )
+        self.lift_align_stall_yaw_epsilon = float(
+            self.get_parameter("lift_align_stall_yaw_epsilon").value
+        )
+        self.lift_align_stall_boost_scale = float(
+            self.get_parameter("lift_align_stall_boost_scale").value
+        )
         self.lift_settle_sec = float(self.get_parameter("lift_settle_sec").value)
+        self.lift_align_settle_yaw_tolerance = float(
+            self.get_parameter("lift_align_settle_yaw_tolerance").value
+        )
+        self.lift_stillness_confirm_sec = float(
+            self.get_parameter("lift_stillness_confirm_sec").value
+        )
+        self.lift_stillness_yaw_rate_tolerance = float(
+            self.get_parameter("lift_stillness_yaw_rate_tolerance").value
+        )
         self.lift_precheck_position_tolerance = float(
             self.get_parameter("lift_precheck_position_tolerance").value
         )
@@ -608,6 +802,37 @@ class CapstoneTaskPlanner(Node):
         self.amr1_replace_safety_resume_distance = float(
             self.get_parameter("amr1_replace_safety_resume_distance").value
         )
+        self.home_arrival_slack_distance = float(
+            self.get_parameter("home_arrival_slack_distance").value
+        )
+        self.peer_guard_enabled = bool(self.get_parameter("peer_guard_enabled").value)
+        self.peer_guard_stop_clearance = float(
+            self.get_parameter("peer_guard_stop_clearance").value
+        )
+        self.peer_guard_resume_clearance = float(
+            self.get_parameter("peer_guard_resume_clearance").value
+        )
+        self.peer_guard_predict_horizon_sec = float(
+            self.get_parameter("peer_guard_predict_horizon_sec").value
+        )
+        self.peer_guard_max_angular_speed = float(
+            self.get_parameter("peer_guard_max_angular_speed").value
+        )
+        self.peer_guard_pose_timeout_sec = float(
+            self.get_parameter("peer_guard_pose_timeout_sec").value
+        )
+        self.peer_guard_brake_time_sec = float(
+            self.get_parameter("peer_guard_brake_time_sec").value
+        )
+        self.peer_guard_brake_margin = float(
+            self.get_parameter("peer_guard_brake_margin").value
+        )
+        self.robot_footprint = (
+            float(self.get_parameter("robot_footprint_x_min").value),
+            float(self.get_parameter("robot_footprint_x_max").value),
+            float(self.get_parameter("robot_footprint_y_min").value),
+            float(self.get_parameter("robot_footprint_y_max").value),
+        )
         self.amr2_start_delay_sec = float(
             self.get_parameter("amr2_start_delay_sec").value
         )
@@ -619,6 +844,14 @@ class CapstoneTaskPlanner(Node):
         )
         self.amr2_wait_precancel_margin = float(
             self.get_parameter("amr2_wait_precancel_margin").value
+        )
+        self.amr2_far_hold_distance = float(
+            self.get_parameter("amr2_far_hold_distance").value
+        )
+        # 0 은 "고정 없음"이 아니라 pre_dock 자체가 되어 버리므로 부호만 취한다.
+        self.amr2_wait_side = -1 if int(self.get_parameter("amr2_wait_side").value) < 0 else 1
+        self.amr2_wait_arrival_tolerance = float(
+            self.get_parameter("amr2_wait_arrival_tolerance").value
         )
         self.amr2_wait_manual_approach_speed = float(
             self.get_parameter("amr2_wait_manual_approach_speed").value
@@ -653,6 +886,9 @@ class CapstoneTaskPlanner(Node):
         self.packing_station_yaw = float(
             self.get_parameter("packing_station_yaw").value
         )
+        self.packing_arrival_tolerance = float(
+            self.get_parameter("packing_arrival_tolerance").value
+        )
         self.packing_align_tolerance = float(
             self.get_parameter("packing_align_tolerance").value
         )
@@ -683,6 +919,12 @@ class CapstoneTaskPlanner(Node):
         self.lift_lower_completion_tolerance = float(
             self.get_parameter("lift_lower_completion_tolerance").value
         )
+        self.lift_lower_settle_still_sec = float(
+            self.get_parameter("lift_lower_settle_still_sec").value
+        )
+        self.lift_lower_settle_still_epsilon = float(
+            self.get_parameter("lift_lower_settle_still_epsilon").value
+        )
         self.lift_verify_timeout_sec = float(
             self.get_parameter("lift_verify_timeout_sec").value
         )
@@ -712,13 +954,33 @@ class CapstoneTaskPlanner(Node):
         self._planning_started = False
         self._amcl_message_counts: dict[str, int] = {}
         self._amcl_first_msg_times: dict[str, object] = {}
+        self._amcl_covariance_by_namespace: dict[str, float] = {}
+        self._amcl_last_valid_time: dict[str, object] = {}
+        self._amcl_reject_count: dict[str, int] = {}
+        self._amcl_guard_tripped: dict[str, bool] = {}
+        # ★ 회차 경계 방어: 러너가 리셋(텔레포트)을 걸었는데 플래너가 옛 명령을 계속
+        # 내보내면, 홈으로 순간이동한 로봇이 직전 회차의 phase(예: reverse) 그대로
+        # 주행한다. 실측: 가드 트립(85.8) → 텔레포트(≈86.0) 이후에도 홈 좌표에서
+        # linear=-1.200 이 4초간 계속 나갔다(trial_seq 는 89.9 에나 도착).
+        # 이 플래그가 서면 모든 주행이 원천 차단되고, _on_trial_seq 만 해제한다.
+        self._motion_inhibited = False
         self._latest_amcl_pose_by_namespace: dict[str, tuple[float, float, float]] = {}
+        self._latest_amcl_pose_time_by_namespace: dict[str, object] = {}
+        # 근접 가드 발동 상태(히스테리시스 + 로그 스로틀)를 로봇별로 기억한다.
+        self._peer_guard_active: dict[str, bool] = {}
+        self._peer_guard_last_log_time: dict[str, object] = {}
         # Per-robot path length, integrated from successive AMCL poses while a
         # mission is active. Used as a "cost of collaboration" KPI in the result
         # report (distance_total_m) alongside the timing totals.
         self._distance_total_by_namespace: dict[str, float] = {}
         self._distance_last_pose_by_namespace: dict[str, tuple[float, float]] = {}
         self._amcl_subscriptions = []
+        # 수동 도킹 상태는 **로봇별**로 보관한다. 예전에는 전역 1개라 두 AMR 이 동시에
+        # 수동 도킹을 못 해서, 다음 주문을 띄우기 전 두 대가 모두 끝나길 기다리는
+        # order barrier 가 필요했다. 로봇별로 나눠 그 제약을 없앤다.
+        self._docking_states: dict[str, dict] = {}
+        # _<phase>_step 들이 참조하는 "지금 처리 중인 로봇" 임시 포인터. _docking_step 이
+        # 매 로봇마다 바인딩하고 순회가 끝나면 반드시 None 으로 되돌린다(stale 방지).
         self._docking_state = None
         self._mission_state = None
         self._order_queue: list[str] = list(self.target_pallets)
@@ -758,6 +1020,54 @@ class CapstoneTaskPlanner(Node):
         self._trial_seq_sub = self.create_subscription(
             Int32, "/experiment/trial_seq", self._on_trial_seq, 10
         )
+        # 러너는 teleport 를 걸기 **직전**에 /experiment/abort 를 올린다. trial_seq 는
+        # 재측위 정착 이후에나 오기 때문에(실측 4초 늦음) 그 공백을 이 신호가 메운다.
+        self._abort_sub = self.create_subscription(
+            Bool, "/experiment/abort", self._on_experiment_abort, 10
+        )
+
+    def _on_experiment_abort(self, msg) -> None:
+        """러너가 회차를 끊는다고 알려왔다 — 다음 trial_seq 까지 완전히 손을 뗀다.
+
+        발산 리셋뿐 아니라 trial_timeout_sec 리셋 경로에도 동일하게 필요하다.
+        """
+        if not bool(msg.data) or self._motion_inhibited:
+            return
+        self.get_logger().warning(
+            "Experiment abort received — halting all motion until the next trial_seq."
+        )
+        self._motion_inhibited = True
+        self._halt_all_motion("experiment abort")
+
+    def _halt_all_motion(self, reason: str) -> None:
+        """Nav2 goal 과 수동 도킹 상태머신을 **양쪽 다** 끊고 0 속도를 낸다.
+
+        한쪽만 끊으면 소용이 없다 — Nav2 만 취소하면 `_docking_step` 이 계속 cmd_vel 을
+        내보내고, 도킹만 지우면 Nav2 가 계속 주행한다. 상태머신을 폐기까지 하는 이유는
+        텔레포트 후 옛 phase 가 되살아나 홈에서 주행하는 것을 막기 위해서다.
+        """
+        for namespace, context in list(self._active_nav_context_by_namespace.items()):
+            goal_handle = (context or {}).get("goal_handle")
+            if goal_handle is None:
+                continue
+            try:
+                goal_handle.cancel_goal_async()
+            except Exception as exc:  # noqa: BLE001
+                self.get_logger().warning(
+                    "Failed to cancel the Nav2 goal for %s while halting: %s"
+                    % (namespace, exc)
+                )
+        self._active_nav_context_by_namespace = {}
+        self._docking_states = {}
+        self._docking_state = None
+        self._manual_control_namespaces = set()
+        self._pending_dispatch = None
+        for namespace in NAV2_NAMESPACE_BY_ROBOT.values():
+            self._publish_stop(namespace)
+        self.get_logger().warning(
+            "All motion halted (%s): Nav2 goals cancelled and manual docking state "
+            "machines discarded for both robots." % reason
+        )
 
     def _on_trial_seq(self, msg) -> None:
         """반복 실험: coordinator 가 다음 회차 seq 를 발행하면 미션을 초기화하고 재plan.
@@ -774,10 +1084,11 @@ class CapstoneTaskPlanner(Node):
         self.get_logger().info(
             "Experiment trial %d: resetting mission state and re-planning." % seq
         )
+        # abort 를 놓쳤거나(러너가 구버전) 취소가 늦은 경우에 대비해 여기서도 한 번 더
+        # 끊는다 — 텔레포트는 이미 끝난 시점이라 옛 명령이 살아 있으면 홈에서 주행한다.
+        self._halt_all_motion("trial %d start" % seq)
         self._planning_started = False
         self._mission_state = None
-        self._docking_state = None
-        self._manual_control_namespaces = set()
         # 협업 멀티오더 큐/완료목록 초기화(다음 회차가 전체 주문을 다시 처리하도록).
         self._completed_orders = []
         self._order_queue = list(self.target_pallets)
@@ -787,6 +1098,13 @@ class CapstoneTaskPlanner(Node):
         # AMCL 재측위를 다시 기다리도록 카운트 초기화(teleport 후 새 위치 수렴 대기).
         self._amcl_message_counts = {}
         self._amcl_first_msg_times = {}
+        self._amcl_covariance_by_namespace = {}
+        # 발산 가드 해제 — 새 회차는 깨끗하게 시작한다.
+        self._amcl_last_valid_time = {}
+        self._amcl_reject_count = {}
+        self._amcl_guard_tripped = {}
+        # 주행 차단 해제 — 여기가 유일한 해제 지점이다(abort/가드 트립으로 걸린 것을 푼다).
+        self._motion_inhibited = False
         # 최초 plan 후 취소됐던 AMCL 대기 타이머를 재생성 → 재측위 후 _try_start_planning.
         if self._amcl_wait_timer is None:
             self._amcl_wait_timer = self.create_timer(1.0, self._try_start_planning)
@@ -810,14 +1128,50 @@ class CapstoneTaskPlanner(Node):
             msg.pose.pose.orientation.z,
             msg.pose.pose.orientation.w,
         )
+        # ★ 발산 방어: 쓰레기 pose 는 **저장 자체를 하지 않는다**. 저장하면 도킹·주행
+        # 계산이 그 값을 쓰고, 목표까지 100만 m 같은 상태에 갇힌다.
+        px, py = msg.pose.pose.position.x, msg.pose.pose.position.y
+        pcov = msg.pose.covariance
+        reject = None
+        if self.amcl_pose_guard_enabled:
+            if not all(math.isfinite(v) for v in (px, py, yaw)):
+                reject = "non-finite"
+            elif max(abs(px), abs(py)) > self.amcl_pose_max_abs_coordinate:
+                reject = "out of bounds (|%.1f|, |%.1f| > %.0f m)" % (
+                    px, py, self.amcl_pose_max_abs_coordinate)
+            elif max(pcov[0], pcov[7]) > self.amcl_pose_max_covariance:
+                reject = "covariance %.3f > %.3f" % (
+                    max(pcov[0], pcov[7]), self.amcl_pose_max_covariance)
+        if reject is not None:
+            n = self._amcl_reject_count.get(namespace, 0) + 1
+            self._amcl_reject_count[namespace] = n
+            if n == 1 or n % 50 == 0:
+                self.get_logger().warning(
+                    "AMCL pose rejected for %s (%s). Ignoring this pose; "
+                    "rejected %d in a row." % (namespace, reject, n)
+                )
+            return
+        if self._amcl_reject_count.get(namespace):
+            self.get_logger().info(
+                "AMCL pose for %s is valid again after %d rejected pose(s)."
+                % (namespace, self._amcl_reject_count[namespace])
+            )
+            self._amcl_reject_count[namespace] = 0
+        self._amcl_last_valid_time[namespace] = self.get_clock().now()
         self._latest_amcl_pose_by_namespace[namespace] = (
             msg.pose.pose.position.x,
             msg.pose.pose.position.y,
             yaw,
         )
+        # 근접 가드가 "이 위치를 믿어도 되나"를 판단하려면 수신 시각이 필요하다.
+        # AMCL 은 갱신될 때만 발행하고, 실제로 얼어붙은 전례가 있다.
+        self._latest_amcl_pose_time_by_namespace[namespace] = self.get_clock().now()
         self._accumulate_distance(
             namespace, msg.pose.pose.position.x, msg.pose.pose.position.y
         )
+        # 출발 게이트용 공분산(위치 대각). AMCL 이 수렴할수록 작아진다.
+        cov = msg.pose.covariance
+        self._amcl_covariance_by_namespace[namespace] = max(cov[0], cov[7])
         count = self._amcl_message_counts.get(namespace, 0) + 1
         self._amcl_message_counts[namespace] = count
         if namespace not in self._amcl_first_msg_times:
@@ -875,6 +1229,15 @@ class CapstoneTaskPlanner(Node):
         if previous_state == state:
             return
         robot_states[namespace] = state
+        # RETURNING 진입 시각. 진입 지점이 코드상 여러 곳(정상 경로 / lift 검증 실패
+        # 폴백 등)이라 개별로 찍으면 누락되기 쉬워, 상태 전이의 단일 통로인 여기서
+        # 한 번만 기록한다(_record_amr_phase 는 이미 값이 있으면 무시한다).
+        if state == "RETURNING":
+            self._record_amr_phase(
+                "amr1" if namespace == self._mission_state.get("amr1_namespace") else "amr2",
+                "returning_start",
+                "블로커 배치를 마치고 pre_dock 으로 후진하기 시작했다.",
+            )
         self._log_robot_info(
             namespace,
             "Mission state changed: %s -> %s (%s)"
@@ -897,6 +1260,10 @@ class CapstoneTaskPlanner(Node):
         "move_to_relocation_start",
         "relocation_dock_complete",
         "relocation_placed",
+        # 주문 완수 이후 구간. 여기가 비어 있으면 간트에 주문 사이가 통째로 빈칸으로
+        # 남아, 다음 주문 출발이 늦는 원인(역할 인계 대기 등)이 보이지 않는다.
+        "returning_start",
+        "role_finished",
     )
     AMR2_PHASE_KEYS = (
         "delay_start",
@@ -908,8 +1275,16 @@ class CapstoneTaskPlanner(Node):
         "digging_start",
         "lift_up_complete",
         "transport_back_complete",
+        # pre_dock 에서 PackingStation 방향으로 제자리 회전하는 단계(packing_align).
+        # 키가 없으면 _record_amr_phase 가 조용히 버린다(`phase_key not in slot` → return).
+        "packing_align_complete",
         "nav_to_packing_start",
         "packing_arrival",
+        # 주문 완수 이후 구간. 주의: 기존 키 `packing_arrival` 은 이름과 달리
+        # **lift down 완료 시점**에 찍힌다(_packing_liftdown_step). 실제 순서는
+        # nav_to_packing_start → packing_delete_done → packing_arrival → role_finished.
+        "packing_delete_done",
+        "role_finished",
     )
 
     def _build_order_metric_slot(self, plan: dict | None) -> dict:
@@ -934,6 +1309,7 @@ class CapstoneTaskPlanner(Node):
             "amr1_move_to_relocation_start_time": None,
             "amr1_relocation_placed_time": None,
             "amr1_home_arrival_time": None,
+            "amr2_home_arrival_time": None,
             "amr2_packing_arrival_time": None,
             "amr1_nav2_total_sec": 0.0,
             "amr2_nav2_total_sec": 0.0,
@@ -960,6 +1336,28 @@ class CapstoneTaskPlanner(Node):
         metrics["orders"] = [
             self._build_order_metric_slot(plan) for plan in order_plans
         ]
+
+    def _order_index_for_target(self, target) -> int | None:
+        """target 팔레트 이름으로 주문 인덱스를 찾는다.
+
+        구멍 2 수정용. 다음 주문으로 **먼저 끝난 로봇이 즉시 출발**하는데, 공유 주문
+        컨텍스트(=`*_order_index`)는 둘째 완료자가 끝나야 바뀐다. 그래서 그 시점에
+        `_current_order_index_for_amr` 로 도장을 찍으면 **이전 주문 슬롯**을 가리키고,
+        그 칸은 이미 차 있으므로 `_record_amr_phase` 가 조용히 버린다(실측: 2번째 주문의
+        amr1.nav_to_predock_start 가 모든 trial 에서 None → 간트 이동 막대 소실).
+        Nav2 goal context 가 들고 있는 target 으로 직접 인덱스를 찾으면 스왑 시점과
+        무관하게 항상 올바른 주문에 찍힌다.
+        """
+        name = getattr(target, "name", None)
+        if not name or self._mission_state is None:
+            return None
+        orders = (
+            self._mission_state.get("result_metrics", {}).get("orders") or []
+        )
+        for idx, order in enumerate(orders):
+            if order.get("target_name") == name:
+                return idx
+        return None
 
     def _current_order_index_for_amr(self, amr_key: str) -> int | None:
         if self._mission_state is None:
@@ -1150,22 +1548,47 @@ class CapstoneTaskPlanner(Node):
             )
             metrics["total_duration_logged"] = True
 
+    # === 간트/KPI 분류 (2026-07-30, 사용자 지정 6분류) ===
+    # 역할·주문별로 잘게 쪼갠 라벨은 두 시스템(v4_2 협업 / One_AMR 독립) 비교를 어렵게
+    # 만든다. 아래 6개로만 분류한다. 같은 분류가 한 역할 안에서 여러 번 나올 수 있으므로
+    # phase_durations 는 **순서 있는 리스트**로 내보낸다(dict 이면 같은 라벨끼리 덮어써진다).
+    CAT_MOVE = "이동"                    # Nav2 로 pre_dock 까지
+    CAT_WAIT = "대기"                    # Nav2 주행 중 대기(출발 지연 포함)
+    CAT_RELOCATE = "재배치"              # 도킹 중 이동은 전부 여기
+    CAT_RELOCATE_WAIT = "재배치 중 대기"  # 재배치 도중 정지
+    CAT_TO_PACKING = "PackingStation 이동"  # pre_dock → PackingStation (+도착 후 삭제/리프트다운)
+    CAT_RETURN = "복귀"                  # pre_dock / PackingStation → 초기위치
+    PHASE_CATEGORIES = (
+        CAT_MOVE, CAT_WAIT, CAT_RELOCATE, CAT_RELOCATE_WAIT, CAT_TO_PACKING, CAT_RETURN,
+    )
+
     AMR1_PHASE_TABLE = (
-        ("Nav2 → pre_dock", "nav_to_predock_start", "nav_to_predock_end"),
-        ("Digging (manual dock + lift up)", "digging_start", "lift_up_complete"),
-        ("Transport → stay_zone", "lift_up_complete", "stay_zone_arrival"),
-        ("Wait at stay_zone", "stay_zone_arrival", "move_to_relocation_start"),
-        ("Move to relocation", "move_to_relocation_start", "relocation_dock_complete"),
-        ("Relocating + LOWERING", "relocation_dock_complete", "relocation_placed"),
+        (CAT_MOVE, "nav_to_predock_start", "nav_to_predock_end"),
+        (CAT_RELOCATE, "digging_start", "lift_up_complete"),
+        (CAT_RELOCATE, "lift_up_complete", "stay_zone_arrival"),
+        (CAT_RELOCATE_WAIT, "stay_zone_arrival", "move_to_relocation_start"),
+        (CAT_RELOCATE, "move_to_relocation_start", "relocation_dock_complete"),
+        (CAT_RELOCATE, "relocation_dock_complete", "relocation_placed"),
+        (CAT_RELOCATE, "relocation_placed", "returning_start"),
+        (CAT_RETURN, "returning_start", "role_finished"),
     )
     AMR2_PHASE_TABLE = (
-        ("대기 (AMR2 start delay)", "delay_start", "delay_end"),
-        ("Nav2 → gate (3.5 m precancel)", "delay_end", "approaching_gate_start"),
-        ("Wait at gate (AMR1 clear)", "approaching_gate_start", "resume_to_predock_start"),
-        ("Nav2 resume → pre_dock", "resume_to_predock_start", "first_pre_dock_arrival"),
-        ("Digging (manual dock + lift up)", "digging_start", "lift_up_complete"),
-        ("Transport reverse → shared pre_dock", "lift_up_complete", "transport_back_complete"),
-        ("Nav2 → PackingStation", "nav_to_packing_start", "packing_arrival"),
+        (CAT_WAIT, "delay_start", "delay_end"),
+        (CAT_MOVE, "delay_end", "approaching_gate_start"),
+        # 구멍 1 수정: 예전 표는 `resume_to_predock_start` 를 경계로 썼는데 그 키를
+        # **기록하는 코드가 어디에도 없어** 항상 None 이었다(모든 주문·모든 trial).
+        # 그래서 "게이트 대기"와 "재개 후 pre_dock 이동" 두 막대가 한 번도 그려진 적이
+        # 없다. 실제로 기록되는 `wait_at_gate_start` 를 경계로 바꿔 두 구간을 되살린다.
+        #   접근 시작 → 게이트 정지  = 이동 (실측 t2/H_02: 24.8 s)
+        #   게이트 정지 → pre_dock 도착 = 대기 + 최종 미세접근 (실측 20.0 s)
+        (CAT_MOVE, "approaching_gate_start", "wait_at_gate_start"),
+        (CAT_WAIT, "wait_at_gate_start", "first_pre_dock_arrival"),
+        (CAT_RELOCATE, "digging_start", "lift_up_complete"),
+        (CAT_RELOCATE, "lift_up_complete", "transport_back_complete"),
+        (CAT_TO_PACKING, "transport_back_complete", "packing_align_complete"),
+        (CAT_TO_PACKING, "nav_to_packing_start", "packing_delete_done"),
+        (CAT_TO_PACKING, "packing_delete_done", "packing_arrival"),
+        (CAT_RETURN, "packing_arrival", "role_finished"),
     )
 
     @staticmethod
@@ -1217,43 +1640,29 @@ class CapstoneTaskPlanner(Node):
         phase_table: tuple,
         orders: list[dict],
     ) -> dict:
-        nav_keys = {
-            ("amr1", "Nav2 → pre_dock"),
-            ("amr1", "Move to relocation"),
-            ("amr2", "Nav2 → gate (3.5 m precancel)"),
-            ("amr2", "Nav2 resume → pre_dock"),
-            ("amr2", "Nav2 → PackingStation"),
-        }
-        manual_keys = {
-            ("amr1", "Digging (manual dock + lift up)"),
-            ("amr1", "Relocating + LOWERING"),
-            ("amr2", "Digging (manual dock + lift up)"),
-        }
-        transport_keys = {
-            ("amr1", "Transport → stay_zone"),
-            ("amr2", "Transport reverse → shared pre_dock"),
-        }
-        wait_keys = {
-            ("amr1", "Wait at stay_zone"),
-            ("amr2", "대기 (AMR2 start delay)"),
-            ("amr2", "Wait at gate (AMR1 clear)"),
-        }
-        totals = {"nav": 0.0, "manual": 0.0, "transport": 0.0, "wait": 0.0}
+        """모든 주문을 합친 6분류 누적 시간.
+
+        예전에는 phase 라벨 문자열을 하드코딩한 집합과 대조했는데, 라벨이 바뀌면 조용히
+        0 이 되는 구조였다(실제로 "Nav2 → PackingStation" 은 이미 라벨이 바뀌어 누락돼
+        있었다). 이제 표 자체가 분류를 들고 있으므로 그대로 합산한다.
+        """
+        totals = {cat: 0.0 for cat in self.PHASE_CATEGORIES}
         for order in orders:
             slot = order.get(amr_key) or {}
             for label, start_key, end_key in phase_table:
                 d = self._safe_delta(slot.get(start_key), slot.get(end_key))
-                if d is None:
-                    continue
-                if (amr_key, label) in nav_keys:
-                    totals["nav"] += d
-                elif (amr_key, label) in manual_keys:
-                    totals["manual"] += d
-                elif (amr_key, label) in transport_keys:
-                    totals["transport"] += d
-                elif (amr_key, label) in wait_keys:
-                    totals["wait"] += d
+                if d is not None and label in totals:
+                    totals[label] += d
         return totals
+
+    def _category_totals(self, slot: dict, phase_table: tuple) -> dict:
+        """한 주문·한 역할의 6분류별 합계."""
+        totals = {cat: 0.0 for cat in self.PHASE_CATEGORIES}
+        for label, start_key, end_key in phase_table:
+            d = self._safe_delta(slot.get(start_key), slot.get(end_key))
+            if d is not None and label in totals:
+                totals[label] += d
+        return {k: round(v, 3) for k, v in totals.items()}
 
     def _build_order_events_table(self, order: dict) -> list[str]:
         amr1 = order.get("amr1") or {}
@@ -1300,17 +1709,59 @@ class CapstoneTaskPlanner(Node):
         amr2_nav2_total = float(metrics.get("amr2_nav2_total_sec", 0.0) or 0.0)
         orders = metrics.get("orders") or []
 
+        # 회차 종료 판정: 두 AMR 이 모두 초기위치로 귀환(home 도착)했을 때만 completed.
+        # (배달 완료가 아니라 물리적 귀환 완료가 종료 조건 — 다음 시뮬로 넘어가는 기준.)
+        amr1_home = metrics.get("amr1_home_arrival_time")
+        amr2_home = metrics.get("amr2_home_arrival_time")
         end_time = None
-        if amr1_idle is not None and amr2_idle is not None:
-            end_time = max(amr1_idle, amr2_idle)
-        total_duration_sec = self._safe_delta(mission_start, end_time)
+        if amr1_home is not None and amr2_home is not None:
+            end_time = max(amr1_home, amr2_home)
+        total_with_return_sec = self._safe_delta(mission_start, end_time)
+
+        # ★ 2026-08-03 주 지표 재정의: KPI 측정 구간에서 **복귀를 제외**한다.
+        #
+        # 이유: One_AMR 은 1대가 순차 처리라 target 을 wait pose 에 내려놓고 blocker 를
+        # 재배치한 뒤 다시 집어 배달한다 — 즉 재배치가 배달보다 **구조적으로 먼저**라,
+        # One_AMR 의 종료점(마지막 배달)에 모든 재배치가 이미 포함된다. 반면 v4_2 는
+        # 두 AMR 이 병렬이라 재배치가 배달보다 늦게 끝난다(실측 3회차 모두, 평균 12.1s).
+        # 그래서 v4_2 만 "마지막 배달"로 끊으면 재배치를 통째로 빠뜨린다.
+        #
+        # 두 버전을 같은 기준으로 놓으려면 "모든 주문의 배달 + 재배치가 끝난 시각"이
+        # 종료점이어야 하고, 그것이 곧 max(마지막 배달, 마지막 재배치) 다(makespan).
+        # 평균을 쓰면 안 된다 — 실측 trial_1 에서 두 값의 평균(199.20)은 AMR1 이 아직
+        # 도킹조차 못 끝낸(relocation_dock_complete=199.35) 시각이라 완료 시점이 아니다.
+        #
+        # 복귀는 (1) 마지막 주문 뒤 1회뿐이라 주문당 처리시간에 안 들어가고,
+        # (2) 초기위치 배치라는 임의의 실험 설정에 종속되며, (3) One_AMR 의 KPI 에는
+        # 아예 없어서 비교가 깨진다. 그래서 주 지표에서 빼고 보조지표로만 남긴다.
+        # 단, **회차 종료 판정(status)은 그대로 복귀까지** 요구한다 — 다음 회차가 깨끗한
+        # 초기상태에서 시작해야 하므로 "종료 조건"과 "측정 구간"을 분리한 것이다.
+        work_end_time = None
+        for order in orders:
+            for slot_key, event_key in (
+                ("amr2", "packing_delete_done"),
+                ("amr1", "relocation_placed"),
+            ):
+                stamp = (order.get(slot_key) or {}).get(event_key)
+                if isinstance(stamp, (int, float)):
+                    if work_end_time is None or stamp > work_end_time:
+                        work_end_time = stamp
+        total_duration_sec = self._safe_delta(mission_start, work_end_time)
+        # 주문 수가 다른 실험끼리 비교할 수 있게 주문당 평균도 함께 낸다.
+        mean_order_processing_sec = None
+        if total_duration_sec is not None and orders:
+            mean_order_processing_sec = round(total_duration_sec / len(orders), 3)
 
         if mission_start is None:
             status = "initialized"
-        elif total_duration_sec is not None:
+        elif total_with_return_sec is not None:
             status = "completed"
         else:
             status = "running"
+        # ★ 발산 방어: 유효 pose 가 끊긴 회차는 결과에 그렇게 남긴다. 러너가 이를 보고
+        # 곧바로 실패 처리하면 trial_timeout_sec(900초)을 기다리지 않아도 된다.
+        if status != "completed" and any(self._amcl_guard_tripped.values()):
+            status = "diverged"
 
         amr1_namespace = self._mission_state.get("amr1_namespace") or "amr1"
         amr2_namespace = self._mission_state.get("amr2_namespace") or "amr2"
@@ -1326,14 +1777,28 @@ class CapstoneTaskPlanner(Node):
         )
         if total_duration_sec is not None:
             md.append(
-                f"- **총 처리 시간: `{total_duration_sec:.3f} s`** "
-                "(주문 시작 → 두 AMR 모두 idle 진입)"
+                f"- **총 처리 시간(주 지표): `{total_duration_sec:.3f} s`** "
+                "(미션 시작 → 모든 주문의 배달·재배치 완료 / **복귀 제외**)"
             )
+            if mean_order_processing_sec is not None:
+                md.append(
+                    f"- 주문당 평균: `{mean_order_processing_sec:.3f} s` "
+                    f"({len(orders)}개 주문)"
+                )
         else:
             md.append(
-                "- **총 처리 시간: `계산 대기 중`** "
-                "(주문 시작 → 두 AMR 모두 idle 진입)"
+                "- **총 처리 시간(주 지표): `계산 대기 중`** "
+                "(미션 시작 → 모든 주문의 배달·재배치 완료 / **복귀 제외**)"
             )
+        if total_with_return_sec is not None:
+            md.append(
+                f"- 보조지표 — 복귀 포함: `{total_with_return_sec:.3f} s` "
+                f"(그중 복귀 `{total_with_return_sec - (total_duration_sec or 0.0):.3f} s`)"
+            )
+        md.append(
+            "- 기준: One_AMR 은 재배치가 배달보다 먼저라 '마지막 배달'이 곧 전체 완료다. "
+            "v4_2 는 병렬이라 재배치가 뒤에 남으므로 `max(배달, 재배치)` 로 맞춘다."
+        )
         md.append("")
         md.append("## AMR 역할 분담")
         md.append("")
@@ -1393,18 +1858,11 @@ class CapstoneTaskPlanner(Node):
             f"| Nav2 이동 시간 (모든 leg 합) | `{amr1_nav2_total:.3f} s` | "
             f"`{amr2_nav2_total:.3f} s` |"
         )
-        md.append(
-            f"| Manual docking + lift 시간 | `{amr1_cum['manual']:.3f} s` | "
-            f"`{amr2_cum['manual']:.3f} s` |"
-        )
-        md.append(
-            f"| Transport/Reverse 시간 | `{amr1_cum['transport']:.3f} s` | "
-            f"`{amr2_cum['transport']:.3f} s` |"
-        )
-        md.append(
-            f"| Stay/Wait 대기 시간 | `{amr1_cum['wait']:.3f} s` | "
-            f"`{amr2_cum['wait']:.3f} s` |"
-        )
+        for category in self.PHASE_CATEGORIES:
+            md.append(
+                f"| {category} | `{amr1_cum.get(category, 0.0):.3f} s` | "
+                f"`{amr2_cum.get(category, 0.0):.3f} s` |"
+            )
         amr1_distance = self._distance_total_by_namespace.get(amr1_namespace, 0.0)
         amr2_distance = self._distance_total_by_namespace.get(amr2_namespace, 0.0)
         md.append(
@@ -1443,35 +1901,79 @@ class CapstoneTaskPlanner(Node):
                           else round(order["amr2"][key], 3))
                     for key in self.AMR2_PHASE_KEYS
                 },
-                "amr1_phase_durations_sec": {
-                    label: self._safe_delta(
+                # 순서 있는 리스트. 같은 분류가 한 역할에 여러 번 나오므로 dict 이면
+                # 뒤엣것이 앞엣것을 덮어써 간트 막대가 사라진다.
+                "amr1_phase_durations_sec": [
+                    [label, self._safe_delta(
                         order.get("amr1", {}).get(s),
                         order.get("amr1", {}).get(e),
-                    )
+                    )]
                     for label, s, e in self.AMR1_PHASE_TABLE
-                },
-                "amr2_phase_durations_sec": {
-                    label: self._safe_delta(
+                ],
+                "amr2_phase_durations_sec": [
+                    [label, self._safe_delta(
                         order.get("amr2", {}).get(s),
                         order.get("amr2", {}).get(e),
-                    )
+                    )]
                     for label, s, e in self.AMR2_PHASE_TABLE
-                },
+                ],
+                # 6분류 합계(표/비교용).
+                "amr1_category_totals_sec": self._category_totals(
+                    order.get("amr1") or {}, self.AMR1_PHASE_TABLE
+                ),
+                "amr2_category_totals_sec": self._category_totals(
+                    order.get("amr2") or {}, self.AMR2_PHASE_TABLE
+                ),
             }
             payload_orders.append(order_payload)
 
         payload = {
             "status": status,
+            # 이 파일이 어떤 기준으로 시간을 쟀는지 스스로 밝힌다. 이 키가 없는 예전
+            # 결과 파일은 total_processing_time_sec 이 **복귀 포함** 값이므로, 나중에
+            # 섞어서 평균 내면 안 된다(실측: 같은 실행에서 183.8s vs 211.5s 차이).
+            "kpi_basis": "work_completion_excl_return",
             "updated_ros_time_sec": round(self._current_ros_time_sec(), 3),
             "mission_start_time": (
                 None if mission_start is None else round(mission_start, 3)
             ),
+            # 주 지표의 종료점 = 모든 주문의 배달·재배치가 끝난 시각(makespan).
+            "work_end_time": (
+                None if work_end_time is None else round(work_end_time, 3)
+            ),
+            # 회차 종료(=두 AMR 이 초기위치 복귀 완료) 시각. 측정 구간이 아니라 종료 조건.
             "mission_end_time": (
                 None if end_time is None else round(end_time, 3)
             ),
+            # ★ 2026-08-05 사용자 결정: 두 프로젝트의 시간 지표를 같은 이름으로 통일한다.
+            #   total_time_sec            = 복귀 **포함** (주 지표)
+            #   total_processing_time_sec = 복귀 **제외**
+            #   return_time_sec           = 복귀 구간만
+            # One_AMR 도 같은 세 이름을 쓰므로 두 결과 파일을 그대로 대조할 수 있고,
+            # 복귀 포함/미포함 어느 쪽으로도 재실행 없이 비교된다.
+            # total_with_return_sec 은 기존 소비자(build_experiment_report 등)를 위해
+            # total_time_sec 과 같은 값으로 남겨 둔다.
+            "total_time_sec": (
+                None if total_with_return_sec is None
+                else round(total_with_return_sec, 3)
+            ),
+            # 복귀 제외 — 작업(배달·재배치)만의 makespan.
             "total_processing_time_sec": (
                 None if total_duration_sec is None
                 else round(total_duration_sec, 3)
+            ),
+            # 주문 수가 다른 실험끼리 비교하기 위한 정규화 지표.
+            "mean_order_processing_time_sec": mean_order_processing_sec,
+            # 하위호환 별칭(= total_time_sec).
+            "total_with_return_sec": (
+                None if total_with_return_sec is None
+                else round(total_with_return_sec, 3)
+            ),
+            # 복귀 구간만 따로. 초기위치 배치에 종속되는 값이라 주 지표에서 뺀 부분.
+            "return_time_sec": (
+                None
+                if (total_with_return_sec is None or total_duration_sec is None)
+                else round(total_with_return_sec - total_duration_sec, 3)
             ),
             "amr1": {
                 "namespace": amr1_namespace,
@@ -1487,9 +1989,11 @@ class CapstoneTaskPlanner(Node):
                     else round(amr1_active_sec, 3)
                 ),
                 "nav2_total_sec": round(amr1_nav2_total, 3),
-                "manual_total_sec": round(amr1_cum["manual"], 3),
-                "transport_total_sec": round(amr1_cum["transport"], 3),
-                "wait_total_sec": round(amr1_cum["wait"], 3),
+                # 6분류 누적(전 주문 합). 예전의 manual/transport/wait 3키를 대체한다.
+                "category_totals_sec": {
+                    cat: round(amr1_cum.get(cat, 0.0), 3)
+                    for cat in self.PHASE_CATEGORIES
+                },
                 "distance_total_m": round(
                     self._distance_total_by_namespace.get(amr1_namespace, 0.0), 3
                 ),
@@ -1508,9 +2012,11 @@ class CapstoneTaskPlanner(Node):
                     else round(amr2_active_sec, 3)
                 ),
                 "nav2_total_sec": round(amr2_nav2_total, 3),
-                "manual_total_sec": round(amr2_cum["manual"], 3),
-                "transport_total_sec": round(amr2_cum["transport"], 3),
-                "wait_total_sec": round(amr2_cum["wait"], 3),
+                # 6분류 누적(전 주문 합). 예전의 manual/transport/wait 3키를 대체한다.
+                "category_totals_sec": {
+                    cat: round(amr2_cum.get(cat, 0.0), 3)
+                    for cat in self.PHASE_CATEGORIES
+                },
                 "distance_total_m": round(
                     self._distance_total_by_namespace.get(amr2_namespace, 0.0), 3
                 ),
@@ -1530,10 +2036,12 @@ class CapstoneTaskPlanner(Node):
             if status == "completed" and not metrics.get("report_completed", False):
                 self._append_result_log(
                     "INFO",
-                    "Mission completed: total=%.3fs amr1_idle=%.3f amr2_idle=%.3f "
+                    "Mission completed: work=%.3fs (복귀 제외, 주 지표) "
+                    "with_return=%.3fs amr1_idle=%.3f amr2_idle=%.3f "
                     "amr1_nav2=%.3fs amr2_nav2=%.3fs"
                     % (
                         total_duration_sec or 0.0,
+                        total_with_return_sec or 0.0,
                         amr1_idle or 0.0,
                         amr2_idle or 0.0,
                         amr1_nav2_total,
@@ -1625,6 +2133,20 @@ class CapstoneTaskPlanner(Node):
                 )
                 continue
 
+            # 수렴 조건: 시간만으로는 부족하다(위 주석 참조). 공분산이 임계 아래로
+            # 내려와야 "자기 위치를 안다"고 볼 수 있다. 값이 아직 없으면 대기.
+            if (self.amcl_ready_max_covariance > 0.0
+                    and settled_sec < self.amcl_ready_covariance_timeout_sec):
+                cov = self._amcl_covariance_by_namespace.get(namespace)
+                if cov is None or cov > self.amcl_ready_max_covariance:
+                    waiting_details.append(
+                        "%s(cov=%s/%.3f)"
+                        % (namespace,
+                           "none" if cov is None else "%.4f" % cov,
+                           self.amcl_ready_max_covariance)
+                    )
+                    continue
+
             ready_namespaces.append(namespace)
 
         return ready_namespaces, waiting_details
@@ -1683,15 +2205,16 @@ class CapstoneTaskPlanner(Node):
 
     def _plan_blocker_assignment(self) -> None:
         queue = list(self._order_queue) if self._order_queue else [self.target_pallet]
-        sorted_queue = sort_orders_by_priority([name for name in queue if name])
+        # PalletBin_Order 에 적힌 순서 그대로(FIFO) 전개한다. 첫 줄이 첫 주문.
+        ordered_queue = [name for name in queue if name]
         order_plans: list[dict] = []
-        for name in sorted_queue:
+        for name in ordered_queue:
             plan = self._build_order_plan(name)
             if plan is not None:
                 order_plans.append(plan)
         if not order_plans:
             self.get_logger().warning(
-                "No valid orders could be planned from %s" % sorted_queue
+                "No valid orders could be planned from %s" % ordered_queue
             )
             return
 
@@ -1772,7 +2295,25 @@ class CapstoneTaskPlanner(Node):
             "amr1_replace_completed": False,
             "relocate": False,
             "amr1_home_sent": False,
+            "amr2_home_sent": False,
             "robot_states": {},
+            # 주문별 역할 부동(floating) 기록. idle_queue 는 각 로봇이 현재 주문에서
+            # 자기 역할을 끝낸 **순서**를 보존한다 — 먼저 끝낸 쪽이 다음 주문의 SUPPORT,
+            # 나중이 MAIN. 첫 완료자는 기다리지 않고 즉시 출발하고(barrier 없음), 공유
+            # order 컨텍스트는 둘째 완료자가 나올 때 교체된다.
+            "robot_availability": {},
+            "idle_queue": [],
+            "idle_pose": {},
+            # 인계 전에 다음 주문 pre_dock 에 먼저 도착한 SUPPORT 를 보류해 두는 자리.
+            "next_order_dock_pending": None,
+            "next_support_namespace": None,
+            # 다음 주문 pre_dock 의 8 m 링에 먼저 도달한 네임스페이스(= 그 주문의 SUPPORT).
+            "next_order_ring_claim": None,
+            # 네임스페이스별 배달 대상 — 공유 컨텍스트가 먼저 교체돼도 엉뚱한 팔레트를
+            # 삭제하지 않도록 packing goal 발행 시점에 못 박아 둔다.
+            "delivered_target_by_namespace": {},
+            # MAIN 이 SUPPORT 도착 전이라 먼 거리에서 대기 중인지.
+            "amr2_far_hold_active": False,
             "result_metrics": self._build_result_metrics(),
         }
         self._seed_order_metric_slots(order_plans)
@@ -1900,6 +2441,9 @@ class CapstoneTaskPlanner(Node):
         self._pending_dispatch = None
 
     def _send_nav_goal(self, context) -> None:
+        # 모든 Nav2 goal 이 지나는 유일한 지점 — 회차가 끊긴 동안은 새 goal 을 막는다.
+        if self._motion_inhibited:
+            return
         namespace = context["namespace"]
         robot = context["robot"]
         pre_dock_process = context["pre_dock_process"]
@@ -1921,14 +2465,21 @@ class CapstoneTaskPlanner(Node):
             current_pose = self._latest_amcl_pose_by_namespace.get(namespace)
             if current_pose is not None:
                 nav_goal_yaw = current_pose[2]
+        # MAIN 이 공유 pre_dock 으로 갈 때는 pre_dock 자체가 아니라 **고정 대기 지점**을
+        # 목표로 준다. 예전처럼 pre_dock 을 목표로 주면 Nav2 가 어느 방향에서든 붙을 수 있어
+        # 대기 위치가 stay_zone 쪽에 잡히는 경우가 생겼다(회차 20 데드락). 게이트 도달 후
+        # pre_dock 까지의 마지막 구간은 _release_amr2_to_shared_pre_dock 의 수동 도킹이 맡는다.
+        goal_pose = pre_dock_process.pre_dock_pose
+        if stage == "amr2_pre_dock":
+            goal_pose = self._compute_amr2_wait_pose(pre_dock_process)
         self.get_logger().info(
             "Sending %s Nav2 goal to %s for robot %s -> (%.3f, %.3f), yaw=%.3f%s"
             % (
                 stage,
                 action_name,
                 robot.prim_path,
-                pre_dock_process.pre_dock_pose.x,
-                pre_dock_process.pre_dock_pose.y,
+                goal_pose.x,
+                goal_pose.y,
                 nav_goal_yaw,
                 " (pre_dock yaw alignment disabled)" if stage.endswith("pre_dock") else "",
             )
@@ -1938,6 +2489,7 @@ class CapstoneTaskPlanner(Node):
             "amr2_pre_dock": "MOVE_TO_PRE_DOCK",
             "amr2_packing_station": "MOVING_TO_PACKING",
             "amr1_return_home": "MOVING_HOME",
+            "amr2_return_home": "MOVING_HOME",
             "amr1_replace_pre_dock": "MOVE_TO_RELOCATION",
             "amr1_next_order_pre_dock": "MOVE_TO_PRE_DOCK",
             "amr2_next_order_pre_dock": "MOVE_TO_PRE_DOCK",
@@ -1971,10 +2523,13 @@ class CapstoneTaskPlanner(Node):
                 order_index=0,
             )
         if stage == "amr1_next_order_pre_dock":
+            # 구멍 2: order_index 를 명시하지 않으면 아직 스왑 전인 이전 주문 슬롯에
+            # 찍히려다 버려진다. goal context 의 target 으로 주문을 특정한다.
             self._record_amr_phase(
                 "amr1",
                 "nav_to_predock_start",
                 "AMR1 Nav2 dispatched toward the next order's shared pre_dock.",
+                order_index=self._order_index_for_target(context.get("target")),
             )
         if stage == "amr2_pre_dock":
             self._record_amr_phase(
@@ -1983,10 +2538,12 @@ class CapstoneTaskPlanner(Node):
                 "AMR2 finished its delay/gate wait and Nav2 dispatch resumed toward the shared pre_dock.",
             )
         if stage == "amr2_next_order_pre_dock":
+            # 구멍 2 (main 쪽 동일 문제).
             self._record_amr_phase(
                 "amr2",
                 "delay_end",
                 "AMR2 Nav2 dispatched toward the next order's shared pre_dock.",
+                order_index=self._order_index_for_target(context.get("target")),
             )
         if stage == "amr2_packing_station":
             self._record_amr_phase(
@@ -2002,8 +2559,8 @@ class CapstoneTaskPlanner(Node):
             self._mission_state["amr1_goal_context"] = context
         send_future = client.send_goal_async(
             self._create_nav_goal(
-                pre_dock_process.pre_dock_pose.x,
-                pre_dock_process.pre_dock_pose.y,
+                goal_pose.x,
+                goal_pose.y,
                 nav_goal_yaw,
             )
         )
@@ -2075,6 +2632,8 @@ class CapstoneTaskPlanner(Node):
                 "%s Nav2 goal failed with status %d"
                 % (stage, result.status)
             )
+            if stage in ("amr1_return_home", "amr2_return_home"):
+                self._handle_home_goal_failure(stage, namespace, context)
             return
 
         robot = context["robot"]
@@ -2103,7 +2662,7 @@ class CapstoneTaskPlanner(Node):
             if self._mission_state is not None:
                 self._mission_state["amr2_at_pre_dock"] = True
                 self._mission_state["amr2_waiting"] = False
-            if self._docking_state is None:
+            if namespace not in self._docking_states:
                 current_pose = self._latest_amcl_pose_by_namespace.get(namespace)
                 if current_pose is None:
                     self.get_logger().warning(
@@ -2136,9 +2695,6 @@ class CapstoneTaskPlanner(Node):
             return
 
         if stage == "amr2_packing_station":
-            self.get_logger().info(
-                "AMR2 reached PackingStation. Starting post-arrival sequence (delete pallet -> lift_down -> 180-degree turn)."
-            )
             current_pose = self._latest_amcl_pose_by_namespace.get(namespace)
             if current_pose is None:
                 self.get_logger().warning(
@@ -2146,6 +2702,27 @@ class CapstoneTaskPlanner(Node):
                     % namespace
                 )
                 return
+            if namespace in self._docking_states:
+                # The single manual-docking resource is still held by the other
+                # AMR (e.g. SUPPORT is relocating the blocker). Starting the
+                # packing post-sequence now would clobber it. Hold here and let
+                # _coordination_step resume once the slot frees.
+                self.get_logger().info(
+                    "AMR2 reached PackingStation but the manual docking slot is busy (held by %s). Holding until it frees."
+                    % self._docking_state.get("namespace")
+                )
+                if self._mission_state is not None:
+                    self._mission_state["amr2_packing_post_pending"] = True
+                self._publish_stop(namespace)
+                self._set_robot_mission_state(
+                    namespace,
+                    "WAIT_FOR_SLOT",
+                    "AMR2 is holding at the PackingStation until the manual docking slot becomes free.",
+                )
+                return
+            self.get_logger().info(
+                "AMR2 reached PackingStation. Starting post-arrival sequence (delete pallet -> lift_down -> 180-degree turn)."
+            )
             self._start_amr2_packing_post_sequence(namespace, current_pose)
             return
 
@@ -2174,15 +2751,37 @@ class CapstoneTaskPlanner(Node):
                     % namespace
                 )
                 return
-            blocker = self._mission_state.get("blocker") if self._mission_state else None
-            pre_dock_process = (
-                self._mission_state.get("blocker_pre_dock_process")
-                if self._mission_state
-                else None
-            )
+            # blocker / pre_dock_process 는 핸들러 진입부에서 이미 goal context 로부터
+            # 언팩돼 있다. 공유 _mission_state 로 덮어쓰면 안 된다 — SUPPORT 가 먼저
+            # 출발한 경우 공유 필드는 아직 **이전 주문**을 가리키고 있기 때문이다.
             if blocker is None or pre_dock_process is None:
                 self.get_logger().warning(
-                    "Mission state missing blocker/pre_dock for next-order AMR1 docking."
+                    "Nav2 goal context is missing blocker/pre_dock for next-order docking."
+                )
+                return
+            # 아직 상대가 이전 주문을 끝내지 못해 공유 상태가 교체되지 않았다면 여기서
+            # 기다린다. 그대로 도킹을 시작하면 _start_docking_from_current_pose 의
+            # relocate 오버라이드가 이전 주문 기준으로 걸려 엉뚱한 흐름을 탄다.
+            goal_order_index = context.get("order_index")
+            if (
+                goal_order_index is not None
+                and self._mission_state is not None
+                and self._mission_state.get("amr1_order_index") != goal_order_index
+            ):
+                self._publish_stop(namespace)
+                self._mission_state["next_order_dock_pending"] = dict(context)
+                self._set_robot_mission_state(
+                    namespace,
+                    "WAIT_FOR_SLOT",
+                    "SUPPORT reached the next order's pre_dock before the other AMR finished; holding until the order handover completes.",
+                )
+                self.get_logger().info(
+                    "%s reached the order-%d pre_dock but the shared order context is still on order %s. Holding."
+                    % (
+                        namespace,
+                        goal_order_index,
+                        self._mission_state.get("amr1_order_index"),
+                    )
                 )
                 return
             self._maybe_start_amr2()
@@ -2219,21 +2818,8 @@ class CapstoneTaskPlanner(Node):
             )
             return
 
-        if stage == "amr1_return_home":
-            self.get_logger().info(
-                "AMR1 returned to its initial position. All orders are completed for AMR1."
-            )
-            if self._mission_state is not None:
-                self._mission_state["amr1_replace_completed"] = True
-            self._record_result_event(
-                "amr1_home_arrival_time",
-                "AMR1 returned to its initial position.",
-            )
-            self._set_robot_mission_state(
-                namespace,
-                "COMPLETED",
-                "AMR1 returned to its initial position and finished the mission.",
-            )
+        if stage in ("amr1_return_home", "amr2_return_home"):
+            self._finish_home_arrival(stage, namespace, "Nav2 goal succeeded")
             return
 
         if stage == "amr1_retreat":
@@ -2270,18 +2856,163 @@ class CapstoneTaskPlanner(Node):
                 "lift_publish_remaining": self.lift_publish_count,
                 "last_lift_publish_time": None,
             }
+            # 로봇별 도킹 슬롯에 등록(전역 1개가 아니라 네임스페이스별).
+            self._docking_states[namespace] = self._docking_state
+            return
+
+    def _check_amcl_pose_guard(self) -> None:
+        """유효한 AMCL pose 가 끊긴 로봇을 세우고 미션을 발산으로 표시한다.
+
+        콜백의 pose 거부만으로는 부족하다 — 거부하면 플래너가 **옛 pose 를 계속 들고**
+        주행을 이어간다. v4_2 는 두 로봇이 한 미션을 나눠 하므로, 한 대라도 발산하면
+        미션이 진행될 수 없다. 둘 다 세우고 회차를 끝낸다.
+        """
+        if not self.amcl_pose_guard_enabled or self._mission_state is None:
+            return
+        namespaces = list(NAV2_NAMESPACE_BY_ROBOT.values())
+        if any(self._amcl_guard_tripped.get(ns) for ns in namespaces):
+            for ns in namespaces:
+                self._publish_stop(ns)   # 발동 후에는 계속 정지 유지
+            return
+        now = self.get_clock().now()
+        for ns in namespaces:
+            last = self._amcl_last_valid_time.get(ns)
+            if last is None:
+                continue   # 아직 한 번도 못 받음 = 기동 전. 출발 게이트가 담당한다.
+            # ★ 2026-08-04: 임무를 마친 로봇은 검사 대상에서 뺀다.
+            # AMCL 은 update_min_d(0.02 m) 미만으로 움직이면 필터를 갱신하지 않아
+            # /amcl_pose 를 아예 발행하지 않는다. 즉 "정지 = 침묵"이 정상 동작이다.
+            # COMPLETED 는 홈에 도착해 회차가 끝난 상태라 정지가 당연한데, 가드는 그
+            # 침묵을 발산으로 읽어 **성공한 회차를 실패로 기록**한다.
+            # 실측(2026-08-03 야간, 주문 4개): 3회차에서 두 로봇 모두 COMPLETED 로 홈
+            # (6.900,-7.771)/(6.798,-9.933) 에 정지한 뒤 t=1844.2 에 트립 —
+            # "AMCL pose rejected" 는 양 로봇 0건으로, 이상한 pose 는 하나도 없었다.
+            # 주문 수가 2→4 로 늘며 회차가 sim 450 s 가 되자 300 s 타임아웃을 넘긴 것이다.
+            # (타임아웃을 더 올리는 것은 주문이 늘면 다시 터지므로 해법이 아니다.)
+            if self._get_robot_mission_state(ns) == "COMPLETED":
+                continue
+            stale = (now - last).nanoseconds / 1e9
+            if stale < self.amcl_pose_guard_timeout_sec:
+                continue
+            self._amcl_guard_tripped[ns] = True
+            # _publish_stop 만으로는 부족하다 — Nav2 는 계속 주행하고, 도킹 상태머신은
+            # 다음 틱에 다시 명령을 낸다. 양쪽을 끊고 다음 trial_seq 까지 잠근다.
+            self._motion_inhibited = True
+            self._halt_all_motion("AMCL pose guard tripped for %s" % ns)
+            self.get_logger().error(
+                "AMCL pose guard TRIPPED for %s: no valid pose for %.1fs "
+                "(%d rejected in a row). Stopping both robots and marking this trial "
+                "as diverged." % (ns, stale, self._amcl_reject_count.get(ns, 0))
+            )
+            self._log_robot_info(
+                ns,
+                "AMCL pose guard tripped — both robots stopped. This trial is recorded "
+                "as diverged; the next trial_seq will reset and recover.",
+            )
+            self._write_result_report()
             return
 
     def _coordination_step(self) -> None:
         if self._mission_state is None:
             return
 
+        self._check_amcl_pose_guard()
+        # 회차가 끊긴 상태에서는 어떤 재디스패치도 하지 않는다(다음 trial_seq 가 해제).
+        if self._motion_inhibited:
+            return
         self._log_pre_dock_tracking_once_per_second()
+        # 다음 주문 SUPPORT 를 정할 8 m 링 선착순 판정(1회 claim, 이후 no-op).
+        self._update_next_order_ring_claim()
         self._maybe_start_amr2()
+
+        # 주문 인계가 끝나길 기다리며 다음 주문 pre_dock 에 서 있던 SUPPORT 를 재개한다.
+        pending_context = self._mission_state.get("next_order_dock_pending")
+        if pending_context is not None:
+            if self._mission_state.get("amr1_order_index") == pending_context.get(
+                "order_index"
+            ):
+                pending_ns = pending_context.get("namespace")
+                pending_pose = (
+                    self._latest_amcl_pose_by_namespace.get(pending_ns)
+                    if pending_ns is not None
+                    else None
+                )
+                if pending_ns is not None and pending_pose is not None:
+                    self._mission_state["next_order_dock_pending"] = None
+                    self.get_logger().info(
+                        "Order handover complete. Resuming %s docking at the next order's pre_dock."
+                        % pending_ns
+                    )
+                    self._maybe_start_amr2()
+                    self._start_docking_from_current_pose(
+                        namespace=pending_ns,
+                        robot=pending_context["robot"],
+                        blocker=pending_context["blocker"],
+                        pre_dock_process=pending_context["pre_dock_process"],
+                        current_pose=pending_pose,
+                        reason="SUPPORT resumed after the order handover",
+                    )
+            return
+
+        # Resume a PackingStation post-sequence that was deferred because MAIN's own
+        # docking slot was still busy (e.g. it was mid pre_dock_fine_approach).
+        packing_ns = self._mission_state.get("amr2_namespace")
+        if (
+            self._mission_state.get("amr2_packing_post_pending")
+            and packing_ns is not None
+            and packing_ns not in self._docking_states
+        ):
+            packing_pose = (
+                self._latest_amcl_pose_by_namespace.get(packing_ns)
+                if packing_ns is not None
+                else None
+            )
+            if packing_ns is not None and packing_pose is not None:
+                self._mission_state["amr2_packing_post_pending"] = False
+                self.get_logger().info(
+                    "Manual docking slot is now free. Resuming AMR2 PackingStation post-sequence."
+                )
+                self._start_amr2_packing_post_sequence(packing_ns, packing_pose)
+            return
 
         amr2_namespace = self._mission_state.get("amr2_namespace")
         if not amr2_namespace:
             return
+
+        # PackingStation 도착을 **플래너가 직접 판정**한다. Nav2 의 StoppedGoalChecker 는
+        # "허용오차 안 + 정지" 를 동시에 요구하는데, MAIN 이 max_vel_x(1.0 m/s)로 통과하면
+        # 0.25 m 반경 안에 있는 시간이 0.5초 남짓이라 정지 조건을 못 채우고 그냥 지나친다
+        # (실측: 최근접 0.047 m 로 지나가고 2.5 m 밖에서 110초 방치).
+        # pre_dock 구간이 이미 쓰는 인수 방식과 동일하게, 허용오차 안에 들어오면 Nav2 를
+        # 취소하고 우리가 세운 뒤 후처리(삭제 → lift down → 180° 회전)를 시작한다.
+        if (
+            not self._mission_state.get("amr2_packing_post_pending")
+            and amr2_namespace not in self._docking_states
+        ):
+            packing_context = self._active_nav_context_by_namespace.get(amr2_namespace)
+            amr2_pose_now = self._latest_amcl_pose_by_namespace.get(amr2_namespace)
+            if (
+                packing_context is not None
+                and packing_context.get("stage") == "amr2_packing_station"
+                and amr2_pose_now is not None
+            ):
+                station = self._compute_packing_station_pose()
+                packing_dist = math.hypot(
+                    amr2_pose_now[0] - station.x, amr2_pose_now[1] - station.y
+                )
+                if packing_dist <= self.packing_arrival_tolerance:
+                    goal_handle = packing_context.get("goal_handle")
+                    if goal_handle is not None:
+                        goal_handle.cancel_goal_async()
+                        packing_context["planner_manual_handoff"] = True
+                    self._publish_stop(amr2_namespace)
+                    self.get_logger().info(
+                        "MAIN reached the PackingStation (distance=%.3f m <= %.2f m). "
+                        "Canceling Nav2 and starting the post-arrival sequence."
+                        % (packing_dist, self.packing_arrival_tolerance)
+                    )
+                    self._start_amr2_packing_post_sequence(amr2_namespace, amr2_pose_now)
+                    return
 
         if self._mission_state.get("amr2_waiting"):
             self._publish_stop(amr2_namespace)
@@ -2322,11 +3053,22 @@ class CapstoneTaskPlanner(Node):
         amr2_state = self._get_robot_mission_state(amr2_namespace)
 
         if (
-            self._docking_state is None
+            amr1_namespace not in self._docking_states
             and amr1_dist <= self.pre_dock_position_handoff_tolerance
             and not self._mission_state.get("relocate")
             and amr1_goal_context is not None
-            and amr1_goal_context.get("stage") == "amr1_pre_dock"
+            # 2번째 주문부터 SUPPORT 는 stage 가 "amr1_next_order_pre_dock" 로 바뀐다.
+            # 예전에는 "amr1_pre_dock" 만 허용해서 그때부터 이 경로가 죽었고, Nav2 의
+            # 도착 선언(StoppedGoalChecker: 위치 0.25 m + **정지**)만 남아 인계가 크게
+            # 늦어졌다(실측: 주문1 지연 3.0 s vs 주문2 지연 54.5 s — 목표 10 cm 안에
+            # 서 있으면서 54.5 초를 버림).
+            # "amr1_replace_pre_dock"(재배치)와 "amr1_return_home"(귀가)은 pre_dock
+            # 도킹이 아니므로 넣지 않는다 — 넣으면 귀가 중 pre_dock 근처를 지나갈 때
+            # 엉뚱하게 도킹이 시작된다.
+            and amr1_goal_context.get("stage") in (
+                "amr1_pre_dock",
+                "amr1_next_order_pre_dock",
+            )
         ):
             amr1_robot = self._mission_state.get("amr1_robot")
             blocker = self._mission_state.get("blocker")
@@ -2355,10 +3097,12 @@ class CapstoneTaskPlanner(Node):
                 return
 
         if (
-            self._docking_state is None
+            amr2_namespace not in self._docking_states
             and self._mission_state.get("amr2_at_pre_dock")
             and not self._mission_state.get("amr2_docking_started")
         ):
+            # blocker 진입 가드는 _start_amr2_target_docking 안에 하나로 모여 있다
+            # (호출처가 6곳이라 호출처마다 두면 반드시 빠뜨린다). 여기서는 그대로 호출한다.
             self.get_logger().info(
                 "AMR2 is already holding at pre-dock. Starting manual target docking now that the manual docking slot is free."
             )
@@ -2381,6 +3125,32 @@ class CapstoneTaskPlanner(Node):
                 and target is not None
                 and target_pre_dock_process is not None
             ):
+                self.get_logger().info(
+                    "AMR1 is in WAIT state and moved %.2f m away from the shared pre_dock. "
+                    "Releasing AMR2 from WAIT toward the shared pre_dock." % amr1_dist
+                )
+                self._release_amr2_to_shared_pre_dock(amr2_pose)
+                return
+
+        # far hold 해제: SUPPORT 가 pre_dock 에 도착했으면 MAIN 을 3 m 게이트까지 전진시킨다.
+        # 남은 거리가 5 m 안팎이라 수동 creep(0.08 m/s)으로는 1분 넘게 걸리므로 Nav2 goal 을
+        # 다시 발행해 정상 흐름(3.5 m precancel → creep → 3 m 정지)을 그대로 태운다.
+        if (
+            self._mission_state.get("amr2_far_hold_active")
+            and self._amr1_reached_pre_dock()
+            and not self._mission_state.get("amr2_at_pre_dock")
+            and not self._mission_state.get("amr2_docking_started")
+        ):
+            amr2_robot = self._mission_state.get("amr2_robot")
+            target = self._mission_state.get("target")
+            target_pre_dock_process = self._mission_state.get("target_pre_dock_process")
+            if (
+                amr2_robot is not None
+                and target is not None
+                and target_pre_dock_process is not None
+            ):
+                self._mission_state["amr2_far_hold_active"] = False
+                self._mission_state["amr2_wait_precanceled"] = False
                 context = {
                     "stage": "amr2_pre_dock",
                     "robot": amr2_robot,
@@ -2389,12 +3159,11 @@ class CapstoneTaskPlanner(Node):
                     "target": target,
                     "pre_dock_process": target_pre_dock_process,
                 }
-                self._mission_state["amr2_waiting"] = False
-                self._mission_state["amr2_wait_precanceled"] = False
                 self._mission_state["amr2_goal_context"] = context
                 self.get_logger().info(
-                    "AMR1 is in WAIT state and moved %.2f m away from the shared pre_dock. Releasing AMR2 from WAIT and sending it back to the shared pre_dock."
-                    % amr1_dist
+                    "SUPPORT reached the shared pre_dock. Releasing MAIN from the %.1f m far hold "
+                    "and sending it forward to the %.1f m wait gate."
+                    % (self.amr2_far_hold_distance, self.amr2_wait_trigger_distance)
                 )
                 self._send_nav_goal(context)
                 return
@@ -2407,13 +3176,35 @@ class CapstoneTaskPlanner(Node):
             and amr2_goal_context is not None
             and amr2_goal_context.get("stage") == "amr2_pre_dock"
         ):
-            precancel_distance = (
-                self.amr2_wait_trigger_distance + self.amr2_wait_precancel_margin
-            )
+            # SUPPORT 가 아직 공유 pre_dock 에 도착하지 않았다면 3 m 게이트까지 들어가면
+            # 안 된다. 그 지점이 SUPPORT 의 **유일한 진입 경로 위**라서, 먼저 가서 서 있으면
+            # 뒤늦게 오는 SUPPORT 가 들이받는다(실측: 84초간 최대 0.58 m 관통, 두 로봇 모두
+            # Nav2 구간이라 플래너 근접 가드는 개입할 수 없었다). 도착 전에는 더 멀리서 대기.
+            # ★ 2026-08-10: 근접 게이트는 "pre_dock 에서 3 m"(원)가 아니라 **고정 대기 지점
+            # 도달**로 판정한다. 원으로 두면 Nav2 경로에 따라 대기 위치가 stay_zone 쪽에
+            # 잡힐 수 있었고, 그때 SUPPORT 가 후진하며 들이받았다(회차 20).
+            # far hold 는 "SUPPORT 진입 경로에서 멀리 떨어져 있기"가 목적이므로 그대로
+            # pre_dock 기준 거리를 쓴다.
+            near_gate = self._amr1_reached_pre_dock()
+            amr2_wait_pose = self._compute_amr2_wait_pose(target_pre_dock_process)
+            if near_gate:
+                gate_distance = self.amr2_wait_arrival_tolerance
+                gate_dist_now = math.hypot(
+                    amr2_pose[0] - amr2_wait_pose.x,
+                    amr2_pose[1] - amr2_wait_pose.y,
+                )
+                gate_approach_pose = amr2_wait_pose
+            else:
+                gate_distance = max(
+                    self.amr2_far_hold_distance, self.amr2_wait_trigger_distance
+                )
+                gate_dist_now = amr2_dist
+                gate_approach_pose = target_pre_dock_pose
+            precancel_distance = gate_distance + self.amr2_wait_precancel_margin
             if (
                 not self._mission_state.get("amr2_wait_precanceled")
-                and amr2_dist <= precancel_distance
-                and amr2_dist > self.amr2_wait_trigger_distance
+                and gate_dist_now <= precancel_distance
+                and gate_dist_now > gate_distance
             ):
                 goal_handle = amr2_goal_context.get("goal_handle")
                 if goal_handle is not None:
@@ -2431,34 +3222,128 @@ class CapstoneTaskPlanner(Node):
                     "AMR2 entered APPROACHING_GATE (Nav2 precanceled at 3.5 m).",
                 )
                 self.get_logger().info(
-                    "AMR2 entered the pre-cancel margin for the %.1f m wait gate (distance=%.3f m <= %.3f m). Canceling Nav2 early and switching to slow manual approach so the final stop lands near %.1f m."
+                    "AMR2 entered the pre-cancel margin for the %s gate (remaining=%.3f m <= %.3f m, "
+                    "gate_tolerance=%.2f m, SUPPORT at pre_dock=%s, gate_pose=(%.3f, %.3f)). "
+                    "Canceling Nav2 early and switching to slow manual approach."
                     % (
-                        self.amr2_wait_trigger_distance,
-                        amr2_dist,
+                        "fixed wait-pose" if near_gate else "far-hold",
+                        gate_dist_now,
                         precancel_distance,
-                        self.amr2_wait_trigger_distance,
+                        gate_distance,
+                        near_gate,
+                        gate_approach_pose.x,
+                        gate_approach_pose.y,
                     )
                 )
                 return
 
             if (
                 self._mission_state.get("amr2_wait_precanceled")
-                and amr2_dist > self.amr2_wait_trigger_distance
+                and gate_dist_now > gate_distance + self.amr2_wait_precancel_margin
             ):
+                # 게이트가 8 m → 3 m 로 바뀌었는데(SUPPORT 가 pre_dock 에 도착) 아직 멀다.
+                # 수동 creep 은 **게이트 직전 margin(0.5 m) 구간용 저속 주행**이지 장거리
+                # 이동 수단이 아니다. 예전에는 이 경우에도 creep 분기로 빠져 4.4 m 를
+                # 0.078 m/s 로 기어갔다(실측 56 초).
+                #
+                # far hold 해제 분기가 amr2_wait_precanceled 를 리셋하지만, 그건
+                # amr2_far_hold_active 가 켜졌을 때 = AMR2 가 8 m 에 **실제로 멈춘** 경우만
+                # 탄다. SUPPORT 가 그 전에 도착하면 플래그가 안 켜져 리셋이 영영 안 된다.
+                # 여기서 그 구멍을 막는다: 남은 거리가 creep 담당 구간을 넘으면 Nav2 에 되돌린다.
+                amr2_robot = self._mission_state.get("amr2_robot")
+                target = self._mission_state.get("target")
+                target_pre_dock_process = self._mission_state.get(
+                    "target_pre_dock_process"
+                )
+                if (
+                    amr2_robot is not None
+                    and target is not None
+                    and target_pre_dock_process is not None
+                ):
+                    self._mission_state["amr2_wait_precanceled"] = False
+                    self._mission_state["amr2_far_hold_active"] = False
+                    context = {
+                        "stage": "amr2_pre_dock",
+                        "robot": amr2_robot,
+                        "namespace": amr2_namespace,
+                        "blocker": target,
+                        "target": target,
+                        "pre_dock_process": target_pre_dock_process,
+                    }
+                    self._mission_state["amr2_goal_context"] = context
+                    self._set_robot_mission_state(
+                        amr2_namespace,
+                        "MOVE_TO_PRE_DOCK",
+                        "Wait gate moved closer while AMR2 was still far; handing the leg back to Nav2 "
+                        "instead of creeping the whole way.",
+                    )
+                    self.get_logger().info(
+                        "AMR2 wait gate switched to the fixed wait pose (tolerance %.2f m) but AMR2 is "
+                        "still %.3f m away (> gate + margin %.3f m). Re-dispatching Nav2 instead of manual creep."
+                        % (
+                            gate_distance,
+                            gate_dist_now,
+                            gate_distance + self.amr2_wait_precancel_margin,
+                        )
+                    )
+                    self._send_nav_goal(context)
+                    return
+
+            if (
+                self._mission_state.get("amr2_wait_precanceled")
+                and gate_dist_now > gate_distance
+            ):
+                # 근접 게이트에서는 pre_dock 이 아니라 고정 대기 지점으로 붙는다.
                 self._approach_amr2_wait_gate_manually(
                     namespace=amr2_namespace,
                     current_pose=amr2_pose,
-                    pre_dock_pose=target_pre_dock_pose,
-                    distance_to_pre_dock=amr2_dist,
+                    pre_dock_pose=gate_approach_pose,
+                    distance_to_pre_dock=gate_dist_now,
                 )
                 return
 
-            if amr2_dist <= self.amr2_wait_trigger_distance:
+            if gate_dist_now <= gate_distance:
+                # ★ 2026-08-03: _publish_stop 만으로는 멈추지 않는다. 그것은 0 속도를
+                # **한 번** 발행할 뿐이고 Nav2 컨트롤러는 20 Hz 로 계속 cmd_vel 을 내보내
+                # 곧바로 덮어쓴다. 진행 중인 goal 을 반드시 취소해야 한다.
+                #
+                # 평소에는 precancel(gate+0.5 m)에서 이미 취소되지만, MAIN 이 게이트 안쪽
+                # 에서 **디스패치되면** precancel 구간을 건너뛰어 goal 이 살아남는다.
+                # 실측: 주문 2 에서 MAIN 이 t=221.8 에 dispatch 되자마자 같은 틱에
+                # amr2_dist(7.84) <= gate(8.0) 으로 far hold 진입 → 상태만 WAIT_AT_GATE 가
+                # 되고 Nav2 는 계속 주행 → t=233~242 에 7.75 m → 0.31 m 로 pre_dock 을
+                # 점거했다. 그 결과 SUPPORT 가 2.14 m 앞에서 막혀 데드락(둘 다 정지).
+                # 이때 far hold 해제 로그는 0 건, SUPPORT 는 10.5 m 밖이었다 — 즉 아무도
+                # 보내지 않았고 취소되지 않은 goal 이 혼자 몰고 간 것이다.
+                self._cancel_amr2_nav_goal(amr2_namespace)
                 self._publish_stop(amr2_namespace)
+                if not self._amr1_reached_pre_dock():
+                    # **far hold**: SUPPORT 가 아직 pre_dock 에 도착하지 않았다. 여기서 멈추되
+                    # 게이트 도달로 **래치하지 않는다** — SUPPORT 가 도착하면 3 m 게이트까지
+                    # 다시 전진해야 하기 때문이다(_coordination_step 의 far-hold 재개 분기).
+                    if not self._mission_state.get("amr2_far_hold_active"):
+                        self._mission_state["amr2_far_hold_active"] = True
+                        self._mission_state["amr2_wait_precanceled"] = False
+                        self._set_robot_mission_state(
+                            amr2_namespace,
+                            "WAIT_AT_GATE",
+                            "MAIN is holding far from the shared pre_dock until SUPPORT arrives there.",
+                        )
+                        self.get_logger().info(
+                            "MAIN reached the %.1f m far hold (distance=%.3f m) while SUPPORT has not reached "
+                            "the shared pre_dock yet. Holding here so it does not block SUPPORT's approach."
+                            % (gate_distance, gate_dist_now)
+                        )
+                    return
+                # far hold 와 같은 이유로 여기서도 goal 을 끊는다. 평소에는 precancel
+                # (3.5 m)에서 이미 취소되지만, MAIN 이 3 m 안쪽에서 디스패치되면 그
+                # 구간을 건너뛰어 goal 이 살아남고 게이트를 그대로 통과해 버린다.
+                self._cancel_amr2_nav_goal(amr2_namespace)
                 self._mission_state["amr2_wait_gate_triggered"] = True
                 self._mission_state["amr2_waiting"] = True
                 self._mission_state["amr2_wait_canceled"] = True
                 self._mission_state["amr2_wait_precanceled"] = False
+                self._mission_state["amr2_far_hold_active"] = False
                 self._set_robot_mission_state(
                     amr2_namespace,
                     "WAIT_AT_GATE",
@@ -2470,9 +3355,13 @@ class CapstoneTaskPlanner(Node):
                     "AMR2 stopped at the 3 m wait gate; holding until AMR1 clears the shared pre_dock.",
                 )
                 self.get_logger().info(
-                    "AMR2 reached the %.1f m wait gate (distance=%.3f m). Stopping immediately and holding there until AMR1 departs pre-dock with the lifted pallet."
+                    "AMR2 reached its fixed wait pose (%.3f, %.3f) — residual %.3f m, tolerance %.2f m, "
+                    "%.3f m from the shared pre_dock. Holding here until AMR1 departs pre-dock with the lifted pallet."
                     % (
-                        self.amr2_wait_trigger_distance,
+                        amr2_wait_pose.x,
+                        amr2_wait_pose.y,
+                        gate_dist_now,
+                        gate_distance,
                         amr2_dist,
                     )
                 )
@@ -2493,7 +3382,7 @@ class CapstoneTaskPlanner(Node):
                 self._mission_state["amr2_waiting"] = False
                 self._mission_state["amr2_wait_canceled"] = True
                 self._mission_state["amr2_wait_precanceled"] = False
-                if self._docking_state is None:
+                if amr2_namespace not in self._docking_states:
                     if amr2_goal_context is not None:
                         amr2_goal_context["planner_manual_handoff"] = True
                     self._publish_stop(amr2_namespace)
@@ -2521,29 +3410,42 @@ class CapstoneTaskPlanner(Node):
                     )
                 return
 
-        if amr2_goal_context is None:
-            return
+        # ★ 2026-08-03: 여기 있던 `if amr2_goal_context is None: return` 를 제거했다.
+        # 그 값의 마지막 실제 사용처는 위쪽(L~3264)이고 아래 블록들은 전부
+        # _active_nav_context_by_namespace 를 쓴다 — 즉 이 return 은 아무것도 보호하지
+        # 않으면서 **재배치 트리거를 통째로 가로막고 있었다**.
+        # 게이트→pre_dock 을 수동 도킹으로 바꾸며 amr2_goal_context 를 None 으로 정리한
+        # 순간(그 자체는 옳다 — 진행 중인 Nav2 goal 이 없으므로) SUPPORT 가 WAIT 에서
+        # 영영 못 나왔다. 실측: SUPPORT 가 t=53.65 WAIT 진입 후 t=173 까지 96 샘플 내내
+        # WAIT, MOVE_TO_RELOCATION 0 회. 그 사이 재배치 조건은 14 초나 충족돼 있었다.
 
         if (
-            self._docking_state is None
+            amr1_namespace not in self._docking_states
             and not self._mission_state.get("amr1_replace_started")
             and amr2_namespace is not None
         ):
-            active_amr2_context = self._active_nav_context_by_namespace.get(amr2_namespace)
+            # ★ 2026-08-03: 판정을 **단조 조건**으로 바꾼다.
+            # 예전에는 `active_amr2_context.stage == "amr2_packing_station"` 과
+            # `amr2_state == "MOVING_TO_PACKING"` 을 요구했는데, 후자는 과도 상태라
+            # 실측에서 14 초짜리 창에 불과했다(t=95.2~109.2). MAIN 이 그 구간에서
+            # 고착하거나 창이 닫힌 뒤 처음 판정이 돌면 재배치를 영영 못 잡는다.
+            # amr2_packing_sent 는 MAIN 이 target 을 싣고 pre_dock 으로 복귀해 packing
+            # 구간에 진입한 순간 True 가 되고 **주문이 끝날 때까지 유지**된다
+            # (_launch_next_order 가 주문 전환 시 False 로 되돌린다). 따라서
+            # MOVING_TO_PACKING / PACKING_* / 그 이후 어느 시점에 판정이 돌아도 성립한다.
+            # amr1_state == "WAIT" 는 SUPPORT 쪽 준비 조건이라 그대로 둔다(stay_zone 에서
+            # blocker 를 든 채 대기 중이라는 뜻이며, 재배치 시작 전까지 유지된다).
             if (
-                active_amr2_context is not None
-                and active_amr2_context.get("stage") == "amr2_packing_station"
+                self._mission_state.get("amr2_packing_sent")
                 and amr1_state == "WAIT"
-                and amr2_state == "MOVING_TO_PACKING"
+                and amr2_dist >= self.amr2_clear_distance_for_amr1_replace
             ):
-                if amr2_dist >= self.amr2_clear_distance_for_amr1_replace:
-                    self.get_logger().info(
-                        "AMR2 is in MOVE state toward PackingStation and is %.2f m away from the shared pre_dock. AMR1 may leave WAIT and start RELOCATION now."
-                        % (
-                            amr2_dist,
-                        )
-                    )
-                    self._maybe_start_amr1_replace_flow()
+                self.get_logger().info(
+                    "AMR2 left the shared pre_dock with the target pallet and is %.2f m "
+                    "away (>= %.2f m). AMR1 may leave WAIT and start RELOCATION now."
+                    % (amr2_dist, self.amr2_clear_distance_for_amr1_replace)
+                )
+                self._maybe_start_amr1_replace_flow()
 
         active_amr1_context = self._active_nav_context_by_namespace.get(amr1_namespace)
         active_amr2_context = self._active_nav_context_by_namespace.get(amr2_namespace)
@@ -2617,15 +3519,63 @@ class CapstoneTaskPlanner(Node):
         )
         self._send_nav_goal(context)
 
+    def _amr1_reached_pre_dock(self) -> bool:
+        """SUPPORT 가 공유 pre_dock 에 도달해 작업을 시작했는가.
+
+        MAIN 이 3 m 게이트까지 들어가도 되는지 판단하는 근거. 도착 전에 들어가면 SUPPORT 의
+        진입 경로를 막는다.
+        """
+        if self._mission_state is None:
+            return False
+        namespace = self._mission_state.get("amr1_namespace")
+        if namespace is None:
+            return False
+        if namespace in self._docking_states:
+            return True  # 수동 도킹 슬롯 보유 = pre_dock 에 도착해 작업 중
+        return self._get_robot_mission_state(namespace) in (
+            "DIGGING",
+            "LIFTING_UP",
+            "TRANSPORTING",
+            "ALIGNING_TO_STAY",
+            "MOVING_TO_STAY",
+            "WAIT",
+            "MOVE_TO_RELOCATION",
+            "RELOCATING",
+            "LOWERING",
+            "RETURNING",
+        )
+
+    def _log_amr2_blocker_hold(self, amr1_state, amr1_dist) -> None:
+        """MAIN 이 blocker 때문에 진입을 보류 중임을 1 초에 한 번 남긴다.
+
+        이 로그가 없어서 E 라인 충돌을 진단할 때 상태 전이를 역추적해야 했다 —
+        "왜 MAIN 이 기다리는가/왜 안 기다렸는가"가 로그에 드러나야 한다.
+        """
+        now = self.get_clock().now()
+        last = getattr(self, "_amr2_blocker_hold_last_log", None)
+        if last is not None and (now - last).nanoseconds / 1e9 < 1.0:
+            return
+        self._amr2_blocker_hold_last_log = now
+        self.get_logger().info(
+            "AMR2 is at pre_dock but holding: SUPPORT has not cleared the blocker yet "
+            "(amr1_state=%s, amr1_dist=%.3f m, need state in "
+            "ALIGNING_TO_STAY/MOVING_TO_STAY/WAIT and dist > %.3f m)."
+            % (amr1_state, amr1_dist, self.amr1_clear_distance_for_amr2)
+        )
+
     def _maybe_resume_amr2(self) -> None:
         if self._mission_state is None:
             return
         if self._mission_state.get("amr2_docking_started"):
             return
 
-        if self._mission_state.get("amr2_at_pre_dock") and self._docking_state is None:
-            amr2_namespace = self._mission_state.get("amr2_namespace")
-            current_pose = None if amr2_namespace is None else self._latest_amcl_pose_by_namespace.get(amr2_namespace)
+        amr2_namespace = self._mission_state.get("amr2_namespace")
+        if (
+            self._mission_state.get("amr2_at_pre_dock")
+            and amr2_namespace is not None
+            and amr2_namespace not in self._docking_states
+        ):
+            current_pose = self._latest_amcl_pose_by_namespace.get(amr2_namespace)
             if current_pose is not None:
                 self.get_logger().info(
                     "AMR2 is already at pre-dock and the manual docking slot is free. Starting target docking."
@@ -2638,28 +3588,122 @@ class CapstoneTaskPlanner(Node):
             amr2_namespace = self._mission_state.get("amr2_namespace")
             target_pre_dock_process = self._mission_state.get("target_pre_dock_process")
             if amr2_robot is not None and amr2_namespace is not None and target_pre_dock_process is not None:
-                context = {
-                    "stage": "amr2_pre_dock",
-                    "robot": amr2_robot,
-                    "namespace": amr2_namespace,
-                    "blocker": self._mission_state["target"],
-                    "target": self._mission_state["target"],
-                    "pre_dock_process": target_pre_dock_process,
-                }
+                current_pose = self._latest_amcl_pose_by_namespace.get(amr2_namespace)
+                if current_pose is None:
+                    return
                 self.get_logger().info(
-                    "AMR1 is clear of blocker pre-dock. Resuming AMR2 from its hold point toward target pre-dock."
+                    "AMR1 is clear of blocker pre-dock. Resuming AMR2 from its hold point "
+                    "toward the shared pre_dock."
                 )
-                self._mission_state["amr2_waiting"] = False
-                self._mission_state["amr2_goal_context"] = context
-                self._record_amr_phase(
-                    "amr2",
-                    "resume_to_predock_start",
-                    "AMR2 Nav2 resumed from wait gate toward the shared pre_dock after AMR1 cleared.",
+                self._release_amr2_to_shared_pre_dock(current_pose)
+
+    def _cancel_amr2_nav_goal(self, namespace: str) -> bool:
+        """MAIN 의 진행 중인 Nav2 goal 을 취소한다. 취소했으면 True.
+
+        게이트에서 멈추려면 _publish_stop(0 속도 1회)만으로는 부족하다 — Nav2 컨트롤러가
+        20 Hz 로 계속 cmd_vel 을 내보내 즉시 덮어쓴다. goal 자체를 끊어야 멈춘다.
+
+        _mission_state["amr2_goal_context"] 와 _active_nav_context_by_namespace 를 모두
+        본다. 전자는 goal 발행 지점에서만 갱신되고 후자는 goal 수락/완료 시점에 관리되므로
+        상황에 따라 한쪽만 살아 있을 수 있다.
+        """
+        cancelled = False
+        contexts = []
+        if self._mission_state is not None:
+            contexts.append(self._mission_state.get("amr2_goal_context"))
+        contexts.append(self._active_nav_context_by_namespace.get(namespace))
+        seen = set()
+        for context in contexts:
+            if not context or id(context) in seen:
+                continue
+            seen.add(id(context))
+            goal_handle = context.get("goal_handle")
+            if goal_handle is None:
+                continue
+            try:
+                goal_handle.cancel_goal_async()
+                cancelled = True
+            except Exception as exc:  # noqa: BLE001
+                self.get_logger().warning(
+                    "Failed to cancel the Nav2 goal for %s at the wait gate: %s"
+                    % (namespace, exc)
                 )
-                self._send_nav_goal(context)
+        if cancelled:
+            self._active_nav_context_by_namespace.pop(namespace, None)
+        return cancelled
+
+    def _release_amr2_to_shared_pre_dock(self, current_pose) -> bool:
+        """게이트(3 m)에서 공유 pre_dock 까지의 **마지막 구간을 수동으로** 진행시킨다.
+
+        이 마지막 3 m 를 Nav2 로 두면 DWB 가 깨진다 — min_vel_x=0 이면 "아무것도 안 함"이
+        최고점이 되어 고정점에 갇히고(실측: 목표 2.16 m 앞 23초간 1 cm 이동), min_vel_x>0
+        이면 정지·제자리회전을 못 해 목표 주위를 돈다(실측: 25초에 0.68 m, 회전 1005°).
+        수동 도킹은 같은 구간을 경로효율 99% 로 주파한다.
+
+        ★ 해제 경로가 두 곳(_coordination_step 의 WAIT 해제, _maybe_resume_amr2)이라
+        여기 하나로 모은다 — 예전에 호출처 한쪽만 고쳤다가 다른 쪽이 그대로 Nav2 를 써서
+        게이트→pre_dock 에 31초가 걸렸다(수동이면 7초).
+
+        진입 가드에 막히면 **플래그를 건드리지 않고** False 를 돌려준다. 먼저 지워버리면
+        다음 틱에 아무도 재개시키지 못하는 미아 상태가 된다.
+        """
+        if self._mission_state is None or current_pose is None:
+            return False
+        allowed, hold_state, hold_dist = self._amr2_may_enter_shared_pre_dock()
+        if not allowed:
+            self._log_amr2_blocker_hold(hold_state, hold_dist)
+            return False
+        self._mission_state["amr2_waiting"] = False
+        self._mission_state["amr2_wait_precanceled"] = False
+        self._mission_state["amr2_far_hold_active"] = False
+        self._mission_state["amr2_goal_context"] = None
+        self._record_amr_phase(
+            "amr2",
+            "resume_to_predock_start",
+            "AMR2 resumed from the wait gate toward the shared pre_dock (manual) "
+            "after AMR1 cleared.",
+        )
+        self._start_amr2_target_docking(current_pose)
+        return True
+
+    def _amr2_may_enter_shared_pre_dock(self):
+        """MAIN 이 공유 pre_dock 에 진입해도 되는가 = SUPPORT 가 blocker 를 치우고 물러났는가.
+
+        (ok, amr1_state, amr1_dist) 를 돌려준다. 판정에 필요한 정보가 없으면 기존 동작을
+        유지하도록 통과시킨다(여기서 막으면 영구 정지가 된다).
+        """
+        if self._mission_state is None:
+            return True, "n/a", float("inf")
+        amr1_namespace = self._mission_state.get("amr1_namespace")
+        process = self._mission_state.get("blocker_pre_dock_process")
+        if amr1_namespace is None or process is None:
+            return True, "n/a", float("inf")
+        amr1_pose = self._latest_amcl_pose_by_namespace.get(amr1_namespace)
+        if amr1_pose is None:
+            return True, "n/a", float("inf")
+        pre_dock = process.pre_dock_pose
+        dist = math.hypot(amr1_pose[0] - pre_dock.x, amr1_pose[1] - pre_dock.y)
+        state = self._get_robot_mission_state(amr1_namespace)
+        ok = (
+            state in ("ALIGNING_TO_STAY", "MOVING_TO_STAY", "WAIT")
+            and dist > self.amr1_clear_distance_for_amr2
+        )
+        return ok, state, dist
 
     def _start_amr2_target_docking(self, current_pose: tuple[float, float, float]) -> None:
         if self._mission_state is None or self._mission_state.get("amr2_docking_started"):
+            return
+        # ★ 2026-08-03 안전 가드 — **여기가 유일한 choke point 다.**
+        # MAIN 의 dock 경로는 공유 pre_dock 에서 target 까지 직선인데 그 선상에 blocker 가
+        # 놓여 있다(E 라인: pre_dock 2.911 → E_02 6.755 사이에 E_01 이 5.411). 따라서
+        # SUPPORT 가 blocker 를 들고 물러난 뒤에만 진입해야 한다.
+        # 이 함수는 6곳에서 호출되므로 호출처마다 가드를 두면 반드시 빠뜨린다 — 실제로
+        # _coordination_step 한 곳만 막았더니 _maybe_resume_amr2 경로로 새어나가
+        # MAIN 이 SUPPORT 보다 69초 먼저 pre_dock 에 진입, 두 로봇 footprint 가 0.406 m
+        # 겹쳐 peer guard 가 양쪽 linear 을 0 으로 만드는 데드락이 났다.
+        allowed, amr1_state, amr1_dist = self._amr2_may_enter_shared_pre_dock()
+        if not allowed:
+            self._log_amr2_blocker_hold(amr1_state, amr1_dist)
             return
         amr2_namespace = self._mission_state.get("amr2_namespace")
         amr2_robot = self._mission_state.get("amr2_robot")
@@ -2736,35 +3780,59 @@ class CapstoneTaskPlanner(Node):
                 pre_dock_pose.z,
             )
 
+    @staticmethod
+    def _perpendicular_offset_pose(
+        pre_dock_pose: Pose3D, approach_axis: str, sign: int, distance: float
+    ) -> Pose3D:
+        """pre_dock 에서 접근축에 **수직**으로 sign*distance 만큼 떨어진 지점.
+
+        approach_axis 는 blocker→pre_dock 의 축이므로 수직축은 그 반대다:
+          "x" (blocker/target 이 y 를 공유)  → 수직축 y
+          "y" (x 를 공유)                   → 수직축 x
+        MAIN 대기 지점과 SUPPORT stay_zone 이 **같은 축·반대 부호**를 쓰도록 여기 하나로 모은다.
+        """
+        if approach_axis == "x":
+            return Pose3D(pre_dock_pose.x, pre_dock_pose.y + sign * distance, pre_dock_pose.z)
+        return Pose3D(pre_dock_pose.x + sign * distance, pre_dock_pose.y, pre_dock_pose.z)
+
+    def _compute_amr2_wait_pose(self, pre_dock_process) -> Pose3D:
+        """MAIN 이 SUPPORT 를 기다리는 **고정 지점**.
+
+        기존에는 "pre_dock 에서 amr2_wait_trigger_distance(3 m)" 라는 원이라 Nav2 경로에
+        따라 대기 위치가 달라졌고, stay_zone 과 같은 쪽에 서면 SUPPORT 가 후진하며 들이받았다
+        (실측 6주문 20회차: L 라인에서 9회는 남쪽, 회차 20 만 북쪽 → 충돌 → 데드락 → 실패).
+        이제 항상 amr2_wait_side 쪽 한 점이고, stay_zone 은 반대편이라 둘은
+        amr1_retreat_distance + amr2_wait_trigger_distance 만큼 떨어진다.
+        """
+        return self._perpendicular_offset_pose(
+            pre_dock_process.pre_dock_pose,
+            pre_dock_process.approach_axis,
+            self.amr2_wait_side,
+            self.amr2_wait_trigger_distance,
+        )
+
     def _compute_amr1_retreat_pose(self, amr1_pose: tuple[float, float, float]) -> tuple[Pose3D, float]:
+        """SUPPORT 가 blocker 를 든 채 물러날 stay_zone 과 그때의 heading.
+
+        ★ 2026-08-10: 예전에는 MAIN 의 **현재 위치**를 보고 반대쪽을 골랐다. 그런데 MAIN 의
+        위치는 Nav2 경로에 따라 달라지고, 이 함수가 불리는 시점(SUPPORT 가 blocker 를 들고
+        pre_dock 로 복귀한 순간)에는 MAIN 이 아직 이동 중일 수 있어 판정이 뒤집혔다.
+        이제 MAIN 대기 지점이 amr2_wait_side 로 고정됐으므로 stay_zone 은 **무조건 그 반대편**
+        이다. 실행 중 MAIN 이 어디 있든 결과가 바뀌지 않는다.
+        """
         mission = self._mission_state
-        pre_dock_pose = mission["blocker_pre_dock_process"].pre_dock_pose
-        approach_axis = mission["blocker_pre_dock_process"].approach_axis
-        amr2_robot = mission.get("amr2_robot")
-        amr2_reference_pose = None if amr2_robot is None else amr2_robot.pose
+        blocker_process = mission["blocker_pre_dock_process"]
+        pre_dock_pose = blocker_process.pre_dock_pose
+        approach_axis = blocker_process.approach_axis
 
-        if approach_axis == "x":
-            amr2_side = -1 if amr2_reference_pose is not None and amr2_reference_pose.y < pre_dock_pose.y else 1
-            retreat_sign = -amr2_side
-            retreat_pose = Pose3D(
-                pre_dock_pose.x,
-                pre_dock_pose.y + (retreat_sign * self.amr1_retreat_distance),
-                pre_dock_pose.z,
-            )
-        else:
-            amr2_side = -1 if amr2_reference_pose is not None and amr2_reference_pose.x < pre_dock_pose.x else 1
-            retreat_sign = -amr2_side
-            retreat_pose = Pose3D(
-                pre_dock_pose.x + (retreat_sign * self.amr1_retreat_distance),
-                pre_dock_pose.y,
-                pre_dock_pose.z,
-            )
-
-        if approach_axis == "x":
-            stay_heading = self._axis_heading("y", -retreat_sign)
-        else:
-            stay_heading = self._axis_heading("x", -retreat_sign)
-
+        retreat_sign = -self.amr2_wait_side
+        retreat_pose = self._perpendicular_offset_pose(
+            pre_dock_pose, approach_axis, retreat_sign, self.amr1_retreat_distance
+        )
+        # 후진으로 stay_zone 에 들어가므로 heading 은 진행 방향의 반대.
+        stay_heading = self._axis_heading(
+            "y" if approach_axis == "x" else "x", -retreat_sign
+        )
         return retreat_pose, stay_heading
 
     def _compute_packing_station_pose(self) -> Pose3D:
@@ -2921,6 +3989,8 @@ class CapstoneTaskPlanner(Node):
             "post_reverse_stage": "amr1_return_home",
             "lift_target_position": 0.0,
         }
+        # 로봇별 도킹 슬롯에 등록(전역 1개가 아니라 네임스페이스별).
+        self._docking_states[amr1_namespace] = self._docking_state
 
     def _move_to_relocation_step(self, current_pose: tuple[float, float, float]) -> None:
         namespace = self._docking_state["namespace"]
@@ -2938,12 +4008,49 @@ class CapstoneTaskPlanner(Node):
 
         distance = math.hypot(pre_dock_pose.x - current_x, pre_dock_pose.y - current_y)
 
-        if distance <= self.pre_dock_position_handoff_tolerance:
+        direction_x = math.cos(base_heading)
+        direction_y = math.sin(base_heading)
+        # 진행축 기준 남은 거리. 도착 시 0, **지나치면 음수**가 된다.
+        # 예전에는 도착 판정이 `distance <= 0.1` 하나뿐이었는데, 이 반경 안으로
+        # 들어가지 못하고 스쳐 지나가면 distance 가 그 뒤로 단조 증가라 판정이
+        # 영원히 참이 되지 않았다 — 실측: 최근접 0.184 m 로 통과한 뒤 목표를
+        # **16 m 지나쳐 linear=1.2 m/s 전속으로 계속 주행**. 타임아웃도 없었다.
+        # _reverse_step 의 along_signed 검사와 같은 방식으로 오버슛을 잡는다.
+        along_remaining = (
+            direction_x * (pre_dock_pose.x - current_x)
+            + direction_y * (pre_dock_pose.y - current_y)
+        )
+        # 최후 안전망: 축이 어긋나 along_remaining 도 안 걸리는 경우까지 대비해
+        # 시작 지점보다 이만큼 더 멀어지면 무조건 멈춘다.
+        start_distance = self._docking_state.setdefault(
+            "move_to_relocation_start_distance", distance
+        )
+        runaway = distance > start_distance + self.move_to_relocation_runaway_margin
+
+        if (
+            distance <= self.pre_dock_position_handoff_tolerance
+            or along_remaining <= self.pre_dock_position_handoff_tolerance
+            or runaway
+        ):
             self._publish_stop(namespace)
+            if runaway:
+                self._log_robot_warning(
+                    namespace,
+                    "Manual move_to_relocation RUNAWAY guard fired: distance=%.3f m exceeded "
+                    "start distance %.3f m by more than %.3f m (along_remaining=%.3f m). "
+                    "Stopping and handing over to docking from here."
+                    % (
+                        distance,
+                        start_distance,
+                        self.move_to_relocation_runaway_margin,
+                        along_remaining,
+                    ),
+                )
             self._log_robot_info(
                 namespace,
-                "Manual move_to_relocation reached pre_dock (distance=%.3f m <= %.3f m). Switching to manual docking for blocker re-placement."
-                % (distance, self.pre_dock_position_handoff_tolerance),
+                "Manual move_to_relocation reached pre_dock (distance=%.3f m, along_remaining=%.3f m, "
+                "tolerance=%.3f m). Switching to manual docking for blocker re-placement."
+                % (distance, along_remaining, self.pre_dock_position_handoff_tolerance),
             )
             mission = self._mission_state
             target = None if mission is None else mission.get("target")
@@ -2968,12 +4075,7 @@ class CapstoneTaskPlanner(Node):
             )
             return
 
-        direction_x = math.cos(base_heading)
-        direction_y = math.sin(base_heading)
-        along_remaining = (
-            direction_x * (pre_dock_pose.x - current_x)
-            + direction_y * (pre_dock_pose.y - current_y)
-        )
+        # direction_x/y, along_remaining 은 위 도착 판정에서 이미 계산했다.
         relative_x = current_x - pre_dock_pose.x
         relative_y = current_y - pre_dock_pose.y
         cross_track_error = (-direction_y * relative_x) + (direction_x * relative_y)
@@ -3036,15 +4138,6 @@ class CapstoneTaskPlanner(Node):
 
         self._publish_cmd_vel(namespace, linear_x, angular_z)
 
-    def _next_order_plan_for_amr1(self) -> dict | None:
-        if self._mission_state is None:
-            return None
-        plans = self._mission_state.get("order_plans") or []
-        idx = self._mission_state.get("amr1_order_index", 0) + 1
-        if 0 <= idx < len(plans):
-            return plans[idx]
-        return None
-
     def _next_order_plan_for_amr2(self) -> dict | None:
         if self._mission_state is None:
             return None
@@ -3083,92 +4176,467 @@ class CapstoneTaskPlanner(Node):
             "amr2_at_pre_dock",
             "amr2_packing_sent",
             "amr2_docking_started",
+            "amr2_packing_post_pending",
+            "amr2_far_hold_active",
         ):
             self._mission_state[key] = False
         self._mission_state["amr2_goal_context"] = None
 
-    def _swap_active_order_for_amr1(self, next_plan: dict) -> None:
-        """Update mission_state's active fields to reflect the new order for AMR1."""
+        # Highlight list is set once at mission start with all order targets;
+        # delivered pallets are hidden via pallet_delete, so no per-order swap
+        # of the highlight is needed here.
 
+    def _advance_amr1_to_next_order_or_home(
+        self, current_pose: tuple[float, float, float]
+    ) -> None:
+        """SUPPORT 가 자기 역할을 끝냈을 때의 마무리 경로(fallback 진입점 포함).
+
+        다음 주문이 남았으면 완료 순서 기반 디스패치로 넘기고(공유 상태는 둘째 완료자가
+        바꾼다), 아니면 초기위치로 귀환한다.
+        """
+        if self._has_next_order() and self._mission_state is not None:
+            namespace = self._mission_state.get("amr1_namespace")
+            if namespace is not None:
+                self._mark_role_finished_and_dispatch(namespace, current_pose)
+                return
+        self._send_amr1_home_goal(current_pose)
+
+    # ------------------------------------------------------------------
+    # Multi-order barrier + floating role reassignment
+    # ------------------------------------------------------------------
+    def _has_next_order(self) -> bool:
+        """True if another order remains after the currently active one."""
+        if self._mission_state is None:
+            return False
+        plans = self._mission_state.get("order_plans") or []
+        return (self._mission_state.get("amr1_order_index", 0) + 1) < len(plans)
+
+    def _mark_role_finished_and_dispatch(
+        self, namespace: str, current_pose: tuple[float, float, float]
+    ) -> None:
+        """`namespace` 가 현재 주문에서 자기 역할을 끝냈다 → IDLE 로 세우고 배정을 시도한다.
+
+        IDLE 로 바뀌는 시점(사용자 지정):
+        - SUPPORT: 블로커 재배치 후 **후진으로 pre_dock 에 도착**했을 때 (`_reverse_step`)
+        - MAIN:    PackingStation 에서 팔레트 삭제 → 리프트 하강 → **180° 제자리 회전 완료**
+                   시점, 즉 Nav2 로 넘어가기 직전 (`_packing_turn_step`)
+
+        **두 AMR 이 모두 IDLE 이 되어야** 다음 주문의 역할을 배정하고 출발시킨다. 먼저 끝낸
+        쪽이 SUPPORT, 나중이 MAIN 이다(완료 순서 = `idle_queue`).
+
+        주의: 공유 필드(blocker/target/pre_dock)는 이 시점에 한 번만 교체되므로,
+        아직 order N 을 마무리 중인 상대가 엉뚱한 팔레트를 삭제하는 문제는 생기지 않는다.
+        """
         if self._mission_state is None:
             return
-        self._mission_state["amr1_order_index"] = self._mission_state.get("amr1_order_index", 0) + 1
+        # 역할 종료 시각. 간트에서 "주문 완수 → 다음 주문 출발" 사이가 빈칸으로
+        # 남지 않도록, 두 역할 모두 여기서 한 번에 찍는다.
+        self._record_amr_phase(
+            "amr1" if namespace == self._mission_state.get("amr1_namespace") else "amr2",
+            "role_finished",
+            "이 AMR 이 현재 주문에서 자기 역할을 마치고 IDLE 이 되었다.",
+        )
+        availability = self._mission_state.setdefault("robot_availability", {})
+        availability[namespace] = "idle"
+        finish_queue = self._mission_state.setdefault("idle_queue", [])
+        if namespace not in finish_queue:
+            finish_queue.append(namespace)
+        self._mission_state.setdefault("idle_pose", {})[namespace] = current_pose
+
+        # 어느 쪽이든 완료 즉시 정지시키고 중립 라벨로 바꾼다. IDLE 은 어떤 coordination
+        # 분기도 키로 잡지 않는 상태라, 대기 중 다른 로직이 오작동하지 않는다.
+        self._set_robot_mission_state(
+            namespace,
+            "IDLE",
+            "AMR finished its role for the active order and is idle, waiting for the role handover.",
+        )
+        self._publish_stop(namespace)
+
+        next_index = self._mission_state.get("amr1_order_index", 0) + 1
+        plans = self._mission_state.get("order_plans") or []
+        if not (0 <= next_index < len(plans)):
+            return
+        next_plan = plans[next_index]
+
+        if len(finish_queue) < 2:
+            # ★ 2026-08-03: 첫 완료자를 SUPPORT 로 **확정하지 않는다**. 역할은 다음 주문
+            # pre_dock 에 대한 근접성으로 정한다(아래 _select_next_order_support).
+            # 완료 순서로 정하면 멀리서 끝낸 쪽이 SUPPORT 가 되고 가까이서 끝낸 쪽이
+            # MAIN 이 되어, MAIN 이 먼저 도착해 pre_dock 을 막는다.
+            # 실측(주문 2): 먼저 완료 9.93 m → SUPPORT, 나중 완료 7.77 m → MAIN.
+            # 가까운 MAIN 이 먼저 도착해 pre_dock 0.31 m 앞을 점거했고, 멀리 있던
+            # SUPPORT 는 2.14 m 앞에서 막혀 양쪽이 정지했다.
+            # 여기서는 다음 주문 pre_dock 으로 **보내기만** 한다. 공유 필드는 그대로 둔다
+            # (상대가 order N 마무리 중 — Nav2 goal context 가 next_plan 을 들고 다닌다).
+            self.get_logger().info(
+                "%s is idle first → dispatching toward order %d (%s) blocker pre_dock. "
+                "Role is NOT bound yet; it is decided by which AMR reaches the %.1f m ring first."
+                % (namespace, next_index, next_plan["target_name"], self.amr2_far_hold_distance)
+            )
+            self._dispatch_next_order_support(namespace, next_plan, next_index)
+            return
+
+        # 둘째 완료자 → order N 종료. 이제 역할을 확정하고 공유 상태를 교체한다.
+        support_namespace = self._select_next_order_support(finish_queue, next_plan)
+        main_namespace = next(ns for ns in finish_queue if ns != support_namespace)
+        already_en_route = finish_queue[0]   # 첫 완료자만 미리 출발해 있다
+        self.get_logger().info(
+            "%s finished second → order %d handover: support=%s, main=%s (first dispatched=%s)."
+            % (namespace, next_index, support_namespace, main_namespace, already_en_route)
+        )
+        # ★ 선택된 SUPPORT 가 먼저 출발한 쪽이 아니면, 먼저 출발한 로봇은 이제 MAIN 이다.
+        # 그 로봇은 `amr1_next_order_pre_dock` goal 로 pre_dock 을 향해 달리는 중이므로
+        # **반드시 끊어야 한다** — 안 끊으면 MAIN 이 그대로 pre_dock 에 진입해 SUPPORT 의
+        # 진입로를 막는다(이번에 관측된 데드락과 동일한 형태). 끊은 뒤 _launch_next_order
+        # 가 MAIN 을 정상 경로(지연 → far hold → 게이트)로 다시 출발시킨다.
+        if support_namespace != already_en_route:
+            self.get_logger().info(
+                "Ring selection overrode finish order: %s (dispatched first) becomes MAIN. "
+                "Cancelling its next-order pre_dock goal so it does not block SUPPORT."
+                % already_en_route
+            )
+            self._cancel_next_order_dispatch(already_en_route)
+        self._launch_next_order(
+            next_index,
+            next_plan,
+            support_namespace,
+            main_namespace,
+            # SUPPORT 가 이미 이동 중이면 재디스패치하지 않고, 아니면 여기서 보낸다.
+            dispatch_support=(support_namespace != already_en_route),
+        )
+
+    def _next_order_pre_dock_distance(self, namespace: str, next_plan: dict):
+        """`namespace` 에서 다음 주문 blocker pre_dock 까지의 거리(모르면 None)."""
+        pose = self._latest_amcl_pose_by_namespace.get(namespace)
+        process = (next_plan or {}).get("blocker_pre_dock_process")
+        if pose is None or process is None:
+            return None
+        pre_dock = process.pre_dock_pose
+        return math.hypot(pose[0] - pre_dock.x, pose[1] - pre_dock.y)
+
+    def _update_next_order_ring_claim(self) -> None:
+        """다음 주문 pre_dock 의 8 m 링에 **먼저 도달한** AMR 을 기록한다(선착순 1회).
+
+        역할을 완료 순서로 정하면 멀리서 끝낸 쪽이 SUPPORT 가 되어 늦게 도착하고,
+        가까이서 끝낸 MAIN 이 먼저 도착해 pre_dock 을 막는다(실측 데드락).
+        링 도달 순서는 거리와 실제 주행 조건을 함께 반영하므로 더 정확한 기준이다.
+
+        같은 틱에 둘 다 링 안이면 pre_dock 에 더 가까운 쪽을 고른다(결정적).
+        """
+        if self._mission_state is None or self._mission_state.get("next_order_ring_claim"):
+            return
+        next_index = self._mission_state.get("amr1_order_index", 0) + 1
+        plans = self._mission_state.get("order_plans") or []
+        if not (0 <= next_index < len(plans)):
+            return
+        next_plan = plans[next_index]
+        availability = self._mission_state.get("robot_availability") or {}
+        candidates = []
+        for namespace, state in availability.items():
+            if state != "idle":
+                continue   # 아직 이전 주문 수행 중인 로봇은 후보가 아니다
+            distance = self._next_order_pre_dock_distance(namespace, next_plan)
+            if distance is not None and distance <= self.amr2_far_hold_distance:
+                candidates.append((distance, namespace))
+        if not candidates:
+            return
+        candidates.sort()
+        claimed = candidates[0][1]
+        self._mission_state["next_order_ring_claim"] = claimed
+        self.get_logger().info(
+            "%s reached the %.1f m ring of order %d blocker pre_dock first (%.2f m) → "
+            "it will be SUPPORT for that order."
+            % (claimed, self.amr2_far_hold_distance, next_index, candidates[0][0])
+        )
+
+    def _select_next_order_support(self, finish_queue, next_plan) -> str:
+        """다음 주문의 SUPPORT 를 고른다 — **완료 순서가 아니라 pre_dock 근접성** 기준.
+
+        1순위: 8 m 링에 먼저 도달해 claim 을 잡은 AMR.
+        2순위: 아직 아무도 링에 못 갔으면 지금 pre_dock 에 더 가까운 AMR.
+        3순위: 위치를 모르면 기존 동작(완료 순서)으로 폴백한다.
+        """
+        claim = self._mission_state.get("next_order_ring_claim")
+        if claim in finish_queue:
+            return claim
+        best, best_distance = None, None
+        for namespace in finish_queue:
+            distance = self._next_order_pre_dock_distance(namespace, next_plan)
+            if distance is None:
+                continue
+            if best_distance is None or distance < best_distance:
+                best, best_distance = namespace, distance
+        if best is None:
+            return finish_queue[0]
+        self.get_logger().info(
+            "No ring claim yet; picking %s as SUPPORT (closest to the next blocker "
+            "pre_dock at %.2f m)." % (best, best_distance)
+        )
+        return best
+
+    def _cancel_next_order_dispatch(self, namespace: str) -> None:
+        """다음 주문 pre_dock 으로 향하던 goal 을 끊고 그 자리에 세운다."""
+        context = self._active_nav_context_by_namespace.get(namespace)
+        goal_handle = (context or {}).get("goal_handle")
+        if goal_handle is not None:
+            try:
+                goal_handle.cancel_goal_async()
+            except Exception as exc:  # noqa: BLE001
+                self.get_logger().warning(
+                    "Failed to cancel the next-order goal for %s: %s" % (namespace, exc)
+                )
+        self._active_nav_context_by_namespace.pop(namespace, None)
+        self._mission_state["next_order_dock_pending"] = None
+        self._publish_stop(namespace)
+
+    def _dispatch_next_order_support(
+        self, namespace: str, next_plan: dict, next_index: int
+    ) -> None:
+        """첫 완료자를 다음 주문의 blocker pre_dock 으로 즉시 보낸다(공유 상태 미변경).
+
+        stage 를 `amr1_next_order_pre_dock` 로 두어, 도착 핸들러가 공유 `_mission_state`
+        대신 이 context 의 blocker/pre_dock 을 쓰게 한다. 인계 전에 도착하면 그 핸들러가
+        `next_order_dock_pending` 으로 보류했다가 인계 후 재개한다.
+        """
+        if self._mission_state is None:
+            return
+        robot_by_namespace = {
+            self._mission_state.get("amr1_namespace"): self._mission_state.get("amr1_robot"),
+            self._mission_state.get("amr2_namespace"): self._mission_state.get("amr2_robot"),
+        }
+        robot = robot_by_namespace.get(namespace)
+        if robot is None:
+            self.get_logger().warning(
+                "Cannot dispatch %s to the next order: robot object not resolved." % namespace
+            )
+            return
+        pre_dock_process = next_plan["blocker_pre_dock_process"]
+        context = {
+            "stage": "amr1_next_order_pre_dock",
+            "robot": robot,
+            "namespace": namespace,
+            "blocker": next_plan["blocker"],
+            "target": next_plan["target"],
+            "pre_dock_process": pre_dock_process,
+            "order_index": next_index,
+        }
+        self._set_robot_mission_state(
+            namespace,
+            "MOVE_TO_PRE_DOCK",
+            "AMR was assigned SUPPORT for the next order and departed immediately.",
+        )
+        self.get_logger().info(
+            "Sending %s to next order %s blocker pre_dock (%.3f, %.3f)."
+            % (
+                namespace,
+                next_plan["target_name"],
+                pre_dock_process.pre_dock_pose.x,
+                pre_dock_process.pre_dock_pose.y,
+            )
+        )
+        self._send_nav_goal(context)
+
+    def _launch_next_order(
+        self,
+        next_index: int,
+        next_plan: dict,
+        support_namespace: str,
+        main_namespace: str,
+        dispatch_support: bool = True,
+    ) -> None:
+        """Bind roles by finish order and swap the shared context to `next_plan`.
+
+        ``dispatch_support=False`` 이면 SUPPORT 는 이미 먼저 출발해 이동 중이므로 Nav2 goal
+        을 다시 보내지 않는다(중복 디스패치 방지). MAIN 은 언제나 여기서부터
+        ``_maybe_start_amr2`` 의 지연 + 웨이트 게이트를 거쳐 출발한다.
+        """
+        if self._mission_state is None:
+            return
+        # Resolve physical robot objects from the current slot bindings before
+        # we overwrite them.
+        robot_by_namespace = {
+            self._mission_state.get("amr1_namespace"): self._mission_state.get("amr1_robot"),
+            self._mission_state.get("amr2_namespace"): self._mission_state.get("amr2_robot"),
+        }
+        support_robot = robot_by_namespace.get(support_namespace)
+        main_robot = robot_by_namespace.get(main_namespace)
+
+        # Re-bind the role slots: amr1_* = SUPPORT, amr2_* = MAIN. Safe here
+        # because both robots are stationary (idle) at the barrier.
+        self._mission_state["amr1_namespace"] = support_namespace
+        self._mission_state["amr1_robot"] = support_robot
+        self._mission_state["amr2_namespace"] = main_namespace
+        self._mission_state["amr2_robot"] = main_robot
+
+        # Swap the shared active-order context to the next order.
         self._mission_state["blocker"] = next_plan["blocker"]
         self._mission_state["target"] = next_plan["target"]
         self._mission_state["blocker_pre_dock_process"] = next_plan["blocker_pre_dock_process"]
         self._mission_state["target_pre_dock_process"] = next_plan["target_pre_dock_process"]
         self.target_pallet = next_plan["target_name"]
-        self._reset_amr1_per_order_flags()
-        # AMR2 must re-trigger its gate for the new order as well.
-        self._reset_amr2_per_order_flags()
-        # Highlight list is set once at mission start with all order targets;
-        # delivered pallets are hidden via pallet_delete, so no per-order swap
-        # of the highlight is needed here.
+        self._mission_state["amr1_order_index"] = next_index
+        self._mission_state["amr2_order_index"] = next_index
 
-    def _send_amr1_to_next_order_pre_dock(
-        self, current_pose: tuple[float, float, float], next_plan: dict
-    ) -> None:
-        amr1_robot = self._mission_state.get("amr1_robot") if self._mission_state else None
-        amr1_namespace = (
-            self._mission_state.get("amr1_namespace") if self._mission_state else None
+        # Reset per-order flags (also clears amr1_goal_sent_time / relocate /
+        # amr2_started so the fresh-order machinery re-arms correctly).
+        self._reset_amr1_per_order_flags()
+        self._reset_amr2_per_order_flags()
+
+        # Clear the barrier bookkeeping and mark both robots busy again.
+        self._mission_state["idle_queue"] = []
+        self._mission_state["next_support_namespace"] = None
+        # 링 claim 은 주문마다 새로 겨룬다.
+        self._mission_state["next_order_ring_claim"] = None
+        availability = self._mission_state.setdefault("robot_availability", {})
+        availability[support_namespace] = "busy"
+        availability[main_namespace] = "busy"
+
+        self._set_robot_mission_state(
+            support_namespace,
+            "MOVE_TO_PRE_DOCK",
+            "AMR was assigned SUPPORT (blocker) for the next order and is moving to the shared pre_dock.",
         )
-        if amr1_robot is None or amr1_namespace is None:
+        self._set_robot_mission_state(
+            main_namespace,
+            "WAIT_DELAYED_START",
+            "AMR was assigned MAIN (target) for the next order and is waiting for its delayed start.",
+        )
+        self._record_amr_phase(
+            "amr2",
+            "delay_start",
+            "MAIN AMR begins WAIT_DELAYED_START for the next order.",
+            order_index=next_index,
+        )
+
+        if not dispatch_support:
+            # SUPPORT 는 자기 역할을 먼저 끝낸 시점에 이미 출발했다. 여기서 다시 goal 을
+            # 보내면 진행 중인 주행이 취소·재계획된다. 대신 MAIN 의 지연 기준 시각만
+            # 지금(=MAIN 이 자기 역할을 끝낸 시각)으로 세운다 — 원래는 SUPPORT 의
+            # amr1_pre_dock goal 발행 시점에 세워지던 값인데, 그 경로를 안 타기 때문이다.
+            # 이 값이 없으면 _maybe_start_amr2 가 즉시 return 해 MAIN 이 영영 출발하지 않는다.
+            self._mission_state["amr1_goal_sent_time"] = self.get_clock().now()
+            self.get_logger().info(
+                "SUPPORT %s is already en route to the next order's pre_dock; skipping re-dispatch. "
+                "MAIN %s starts after %.1fs delay."
+                % (support_namespace, main_namespace, self.amr2_start_delay_sec)
+            )
             return
-        pre_dock_process = next_plan["blocker_pre_dock_process"]
+        if support_robot is None:
+            self.get_logger().warning(
+                "No support robot resolved for the next order; cannot dispatch the SUPPORT AMR."
+            )
+            return
         context = {
-            "stage": "amr1_next_order_pre_dock",
-            "robot": amr1_robot,
-            "namespace": amr1_namespace,
+            "stage": "amr1_pre_dock",
+            "robot": support_robot,
+            "namespace": support_namespace,
             "blocker": next_plan["blocker"],
             "target": next_plan["target"],
-            "pre_dock_process": pre_dock_process,
+            "pre_dock_process": next_plan["blocker_pre_dock_process"],
         }
         self.get_logger().info(
-            "AMR1 advancing to next order %s. Sending Nav2 to next blocker pre_dock (%.3f, %.3f)."
+            "Launching next order %s: sending SUPPORT %s to blocker pre_dock (%.3f, %.3f). MAIN %s starts after the delay via the wait gate."
             % (
                 next_plan["target_name"],
-                pre_dock_process.pre_dock_pose.x,
-                pre_dock_process.pre_dock_pose.y,
+                support_namespace,
+                next_plan["blocker_pre_dock_process"].pre_dock_pose.x,
+                next_plan["blocker_pre_dock_process"].pre_dock_pose.y,
+                main_namespace,
             )
         )
         self._send_nav_goal(context)
 
-    def _send_amr2_to_next_order_pre_dock(self, next_plan: dict) -> None:
+    def _finish_home_arrival(self, stage: str, namespace: str, reason: str) -> None:
+        """귀환 완료 처리(성공 경로와 실패 복구 경로가 공유)."""
+        label = "AMR1" if stage == "amr1_return_home" else "AMR2"
+        self.get_logger().info(
+            "%s returned to its initial position (%s). All orders are completed for %s."
+            % (label, reason, label)
+        )
+        if stage == "amr1_return_home" and self._mission_state is not None:
+            self._mission_state["amr1_replace_completed"] = True
+        # 구멍 3: 마지막 주문에서는 `_mark_role_finished_and_dispatch` 를 타지 않고 바로
+        # 귀가하므로 role_finished 가 영영 안 찍혔다. 그 결과 "복귀" 막대의 **끝점이 없어**
+        # 마지막 주문 복귀 구간이 간트에서 통째로 빈칸이었다(실측 trial_2: returning_start
+        # 193.517 이후 mission_end 218.4 까지 24.9 s 누락). 귀가 도착이 곧 복귀의 끝이므로
+        # 여기서 찍는다. 마지막 주문 슬롯에 명시적으로 기록한다.
+        amr_key = "amr1" if stage == "amr1_return_home" else "amr2"
+        if self._mission_state is not None:
+            orders = (
+                self._mission_state.get("result_metrics", {}).get("orders") or []
+            )
+            if orders:
+                self._record_amr_phase(
+                    amr_key,
+                    "role_finished",
+                    "%s 가 초기위치에 도착해 마지막 주문의 복귀를 마쳤다." % label,
+                    order_index=len(orders) - 1,
+                )
+        self._record_result_event(
+            "%s_home_arrival_time" % ("amr1" if stage == "amr1_return_home" else "amr2"),
+            "%s returned to its initial position." % label,
+        )
+        self._set_robot_mission_state(
+            namespace,
+            "COMPLETED",
+            "%s returned to its initial position and finished the mission." % label,
+        )
+
+    def _handle_home_goal_failure(self, stage: str, namespace: str, context: dict) -> None:
+        """귀환 Nav2 goal 이 실패했을 때의 복구.
+
+        실측 사례: AMR2 가 집 앞 0.322 m 에서 멈췄는데 xy_goal_tolerance 가 0.25 m 라
+        도달로 인정되지 않았고, DWB 가 min_vel_x=0.25 m/s 이하로 기어갈 수 없어 목표 주변에서
+        진동하다 progress checker 에 걸려 ABORTED(status 6). 예전에는 경고만 찍고 끝나서
+        로봇이 MOVING_HOME 에 영원히 머물렀고 → 미션이 completed 가 안 돼 **반복 실험이
+        다음 회차로 넘어가지 못했다**.
+
+        귀환은 미션 작업이 아니라 다음 회차 준비일 뿐이고, 리셋이 어차피 초기위치로
+        teleport 한다. 그러니 실패해도 실험을 멈춰 세우지 않는다: 집 근처면 도착으로 인정하고,
+        멀면 한 번 재시도한 뒤 그래도 안 되면 경고와 함께 완료 처리한다.
+        """
         if self._mission_state is None:
             return
-        amr2_robot = self._mission_state.get("amr2_robot")
-        amr2_namespace = self._mission_state.get("amr2_namespace")
-        if amr2_robot is None or amr2_namespace is None:
-            return
-        pre_dock_process = next_plan["target_pre_dock_process"]
-        context = {
-            "stage": "amr2_next_order_pre_dock",
-            "robot": amr2_robot,
-            "namespace": amr2_namespace,
-            "blocker": next_plan["blocker"],
-            "target": next_plan["target"],
-            "pre_dock_process": pre_dock_process,
-        }
-        self.get_logger().info(
-            "AMR2 advancing to next order %s. Sending Nav2 to next target pre_dock (%.3f, %.3f)."
-            % (
-                next_plan["target_name"],
-                pre_dock_process.pre_dock_pose.x,
-                pre_dock_process.pre_dock_pose.y,
+        pre_dock_process = context.get("pre_dock_process")
+        current_pose = self._latest_amcl_pose_by_namespace.get(namespace)
+        distance = None
+        if pre_dock_process is not None and current_pose is not None:
+            distance = math.hypot(
+                current_pose[0] - pre_dock_process.pre_dock_pose.x,
+                current_pose[1] - pre_dock_process.pre_dock_pose.y,
             )
-        )
-        self._mission_state["amr2_order_index"] = self._mission_state.get("amr2_order_index", 0) + 1
-        self._send_nav_goal(context)
 
-    def _advance_amr1_to_next_order_or_home(
-        self, current_pose: tuple[float, float, float]
-    ) -> None:
-        next_plan = self._next_order_plan_for_amr1()
-        if next_plan is not None:
-            self._swap_active_order_for_amr1(next_plan)
-            self._send_amr1_to_next_order_pre_dock(current_pose, next_plan)
+        if distance is not None and distance <= self.home_arrival_slack_distance:
+            self._finish_home_arrival(
+                stage,
+                namespace,
+                "goal aborted %.3f m from home, within the %.2f m slack"
+                % (distance, self.home_arrival_slack_distance),
+            )
             return
-        self._send_amr1_home_goal(current_pose)
+
+        retry_key = "%s_retry_done" % stage
+        if not self._mission_state.get(retry_key):
+            self._mission_state[retry_key] = True
+            # 재시도는 same-stage 로 한 번만. home_sent 플래그를 풀어야 재발행된다.
+            self._mission_state["%s_home_sent" % stage.split("_")[0]] = False
+            self.get_logger().warning(
+                "%s failed %s from home; retrying the home goal once."
+                % (stage, "at unknown distance" if distance is None else "%.3f m" % distance)
+            )
+            if current_pose is not None:
+                if stage == "amr1_return_home":
+                    self._send_amr1_home_goal(current_pose)
+                else:
+                    self._send_amr2_home_goal(current_pose)
+            return
+
+        self.get_logger().warning(
+            "%s failed again (%s from home). Marking COMPLETED anyway so the repeat "
+            "experiment is not blocked — the trial reset teleports the robot home."
+            % (stage, "unknown distance" if distance is None else "%.3f m" % distance)
+        )
+        self._finish_home_arrival(stage, namespace, "goal aborted, accepted after retry")
 
     def _send_amr1_home_goal(self, current_pose: tuple[float, float, float]) -> None:
         if self._mission_state is None or self._mission_state.get("amr1_home_sent"):
@@ -3201,6 +4669,37 @@ class CapstoneTaskPlanner(Node):
         )
         self._send_nav_goal(context)
 
+    def _send_amr2_home_goal(self, current_pose: tuple[float, float, float]) -> None:
+        if self._mission_state is None or self._mission_state.get("amr2_home_sent"):
+            return
+        amr2_robot = self._mission_state.get("amr2_robot")
+        amr2_namespace = self._mission_state.get("amr2_namespace")
+        if amr2_robot is None or amr2_namespace is None:
+            return
+        self._mission_state["amr2_home_sent"] = True
+        current_yaw = current_pose[2]
+        home_pose = Pose3D(amr2_robot.pose.x, amr2_robot.pose.y, amr2_robot.pose.z)
+        context = {
+            "stage": "amr2_return_home",
+            "robot": amr2_robot,
+            "namespace": amr2_namespace,
+            "blocker": self._mission_state.get("blocker"),
+            "target": self._mission_state.get("target"),
+            "pre_dock_process": PreDockProcessResult(
+                blocker_name=amr2_robot.name,
+                target_name=amr2_robot.name,
+                approach_axis="x",
+                approach_sign=1,
+                pre_dock_pose=home_pose,
+                pre_dock_yaw=current_yaw,
+            ),
+        }
+        self.get_logger().info(
+            "AMR2 finished all orders. Sending Nav2 goal back to its initial position at (%.3f, %.3f)."
+            % (home_pose.x, home_pose.y)
+        )
+        self._send_nav_goal(context)
+
     def _write_pallet_delete_command(self, prim_path: str) -> None:
         payload = {"target_prim_path": prim_path}
         try:
@@ -3225,7 +4724,16 @@ class CapstoneTaskPlanner(Node):
 
         if self._mission_state is None:
             return
-        delivered_target = self._mission_state.get("target")
+        # ★ 2026-08-03: 공유 필드 _mission_state["target"] 을 그대로 쓰면 안 된다.
+        # 역할 배정이 "8 m 링 선착순"으로 바뀌면서, 이 AMR 이 아직 PackingStation 으로
+        # 가는 도중에 상대가 다음 주문의 SUPPORT 로 확정돼 공유 컨텍스트가 **먼저**
+        # 교체될 수 있다. 그러면 여기서 다음 주문의 타겟을 삭제해 버린다.
+        # 배달 대상은 packing goal 을 낼 때 네임스페이스별로 못 박아 두고 그것을 쓴다.
+        delivered_target = (self._mission_state.get("delivered_target_by_namespace") or {}).get(
+            namespace
+        )
+        if delivered_target is None:
+            delivered_target = self._mission_state.get("target")
         target_prim_path = delivered_target.prim_path if delivered_target is not None else ""
         if target_prim_path:
             self._write_pallet_delete_command(target_prim_path)
@@ -3256,6 +4764,8 @@ class CapstoneTaskPlanner(Node):
             "lift_command_sent": False,
             "lift_completion_sent_time": None,
         }
+        # 로봇별 도킹 슬롯에 등록(전역 1개가 아니라 네임스페이스별).
+        self._docking_states[namespace] = self._docking_state
 
     def _packing_delete_wait_step(self, current_pose: tuple[float, float, float]) -> None:
         if self._docking_state is None:
@@ -3275,6 +4785,11 @@ class CapstoneTaskPlanner(Node):
             namespace,
             "PACKING_LIFTDOWN",
             "AMR2 commanded lift_down at PackingStation after pallet deletion.",
+        )
+        self._record_amr_phase(
+            "amr2",
+            "packing_delete_done",
+            "PackingStation 에서 팔레트 삭제가 확인되어 lift_down 으로 넘어간다.",
         )
         self._log_robot_info(
             namespace,
@@ -3302,7 +4817,7 @@ class CapstoneTaskPlanner(Node):
         lowered_enough = current_lift is not None and current_lift <= max(
             self.lift_lower_completion_tolerance, 0.005
         )
-        timed_out = elapsed >= self.lift_verification_timeout_sec
+        timed_out = elapsed >= self.lift_verify_timeout_sec
         if lowered_enough or timed_out:
             self._log_robot_info(
                 namespace,
@@ -3312,6 +4827,16 @@ class CapstoneTaskPlanner(Node):
                     elapsed,
                     timed_out,
                 ),
+            )
+            # 배달 완료(delivery) 기록 — 다음 주문 유무와 무관하게 항상. KPI/idle 마커.
+            self._record_result_event(
+                "amr2_packing_arrival_time",
+                "AMR2 finished delivery and lift_down at PackingStation.",
+            )
+            self._record_amr_phase(
+                "amr2",
+                "packing_arrival",
+                "AMR2 finished delivery and lift_down at PackingStation.",
             )
             self._docking_state["phase"] = "packing_turn"
             self._docking_state["carrying_load"] = False
@@ -3323,29 +4848,12 @@ class CapstoneTaskPlanner(Node):
                 "packing_turn_target_yaw"
             ]
             self._docking_state["packing_turn_progress"] = 0.0
-            if not self._docking_state.get("has_next_order"):
-                # No next order: finalize after lift_down. Skip 180-degree turn.
-                self._publish_stop(namespace)
-                self._record_result_event(
-                    "amr2_packing_arrival_time",
-                    "AMR2 finished delivery and lift_down at PackingStation.",
-                )
-                self._record_amr_phase(
-                    "amr2",
-                    "packing_arrival",
-                    "AMR2 finished delivery and lift_down at PackingStation.",
-                )
-                self._set_robot_mission_state(
-                    namespace,
-                    "COMPLETED",
-                    "AMR2 finished its last order at PackingStation (no more orders).",
-                )
-                self._docking_state = None
-                return
+            # 다음 주문 유무와 무관하게 항상 180° 회전 수행. 회전 완료 후 _packing_turn_step
+            # 에서 다음 주문(있으면) 또는 초기위치 귀환(없으면)으로 분기한다.
             self._set_robot_mission_state(
                 namespace,
                 "PACKING_TURN_180",
-                "AMR2 performing in-place 180-degree turn at PackingStation before next order.",
+                "AMR2 performing in-place 180-degree turn at PackingStation.",
             )
 
     def _packing_turn_step(self, current_pose: tuple[float, float, float]) -> None:
@@ -3365,15 +4873,19 @@ class CapstoneTaskPlanner(Node):
                 "PackingStation 180-degree turn complete (yaw_error=%.3f rad, progress=%.2f). Advancing to next order or finishing."
                 % (yaw_error, progress),
             )
-            next_plan = self._next_order_plan_for_amr2()
-            if next_plan is not None:
-                self._send_amr2_to_next_order_pre_dock(next_plan)
-            else:
-                self._set_robot_mission_state(
-                    namespace,
-                    "COMPLETED",
-                    "AMR2 completed PackingStation post-sequence; no further orders.",
+            if self._has_next_order():
+                # Multi-order barrier: the MAIN AMR finished delivering the
+                # target (packing post-sequence done). Mark it idle and wait for
+                # the SUPPORT AMR to finish relocation before launching the next
+                # order with idle-order role re-assignment.
+                self.get_logger().info(
+                    "AMR2 finished the PackingStation post-sequence. Marking it idle at the order barrier."
                 )
+                self._docking_state = None
+                self._mark_role_finished_and_dispatch(namespace, current_pose)
+                return
+            # 남은 주문 없음 → 초기위치로 귀환(Nav2). 귀환 도착 시 COMPLETED.
+            self._send_amr2_home_goal(current_pose)
             self._docking_state = None
             return
         self._run_forward_in_place_rotation_step(
@@ -3388,22 +4900,50 @@ class CapstoneTaskPlanner(Node):
         )
 
     def _docking_step(self) -> None:
+        """로봇별 도킹 슬롯을 순회하며 각자의 phase 를 진행한다.
+
+        `_<phase>_step` 들은 전부 `self._docking_state` 를 보므로, 로봇마다 그 포인터를
+        바인딩한 뒤 dispatch 하고 결과를 슬롯에 반영한다(step 안에서 `self._docking_state`
+        를 None 으로 두면 = 그 로봇 도킹 종료). 순회가 끝나면 포인터를 반드시 None 으로
+        되돌린다 — 남겨두면 0.2 s 주기의 `_coordination_step` 이 stale 포인터를 보고
+        엉뚱한 로봇 기준으로 판정한다.
+        """
+        # 회차가 끊긴 상태에서는 phase 를 진행시키지도 않는다. 명령은 _publish_cmd_vel
+        # 이 0 으로 눌러주지만, 상태머신이 계속 돌면 텔레포트된 좌표를 기준으로 phase 가
+        # 잘못 전이돼(예: 홈에서 "pre_dock 도달") 다음 회차까지 오염된다.
+        if self._motion_inhibited:
+            return
+        # step 안에서 슬롯이 추가·삭제될 수 있으므로 키를 스냅샷해 순회한다.
+        for namespace in list(self._docking_states):
+            state = self._docking_states.get(namespace)
+            if state is None:
+                continue
+            current_pose = self._latest_amcl_pose_by_namespace.get(namespace)
+            if current_pose is None:
+                continue
+            self._docking_state = state
+            self._dispatch_docking_phase(current_pose)
+            if self._docking_state is None:
+                self._docking_states.pop(namespace, None)
+            else:
+                self._docking_states[namespace] = self._docking_state
+        self._docking_state = None
+
+    def _dispatch_docking_phase(self, current_pose: tuple[float, float, float]) -> None:
         if self._docking_state is None:
             return
-
-        namespace = self._docking_state["namespace"]
-        current_pose = self._latest_amcl_pose_by_namespace.get(namespace)
-        if current_pose is None:
-            return
-
         self._log_manual_phase_state_once_per_second(current_pose)
         phase = self._docking_state["phase"]
-        if phase == "align":
+        if phase == "pre_dock_fine_approach":
+            self._pre_dock_fine_approach_step(current_pose)
+        elif phase == "align":
             self._align_step(current_pose)
         elif phase == "pre_turn_forward":
             self._pre_turn_forward_step(current_pose)
         elif phase == "start_settle":
             self._start_settle_step()
+        elif phase == "dock_entry_realign":
+            self._dock_entry_realign_step(current_pose)
         elif phase == "dock":
             self._dock_forward_step(current_pose)
         elif phase == "pre_lift_stop":
@@ -3430,8 +4970,124 @@ class CapstoneTaskPlanner(Node):
             self._packing_liftdown_step(current_pose)
         elif phase == "packing_turn":
             self._packing_turn_step(current_pose)
+        elif phase == "packing_align":
+            self._packing_align_step(current_pose)
         elif phase == "home_align":
             self._home_align_step(current_pose)
+
+    def _start_pre_dock_fine_approach(
+        self,
+        namespace: str,
+        robot,
+        blocker,
+        pre_dock_process,
+        current_pose: tuple[float, float, float],
+        reason: str,
+        lift_target_position: float | None,
+        initial_carrying_load: bool,
+        post_reverse_stage: str | None,
+        gap: float,
+    ) -> None:
+        """Nav2 가 남긴 pre_dock 위치 오차를 수동 주행으로 마저 좁힌다."""
+        active_context = self._active_nav_context_by_namespace.get(namespace)
+        if active_context is not None:
+            goal_handle = active_context.get("goal_handle")
+            if goal_handle is not None:
+                goal_handle.cancel_goal_async()
+                active_context["planner_manual_handoff"] = True
+        self._manual_control_namespaces.add(namespace)
+        self._docking_state = {
+            "phase": "pre_dock_fine_approach",
+            "namespace": namespace,
+            "robot": robot,
+            "blocker": blocker,
+            "pre_dock_process": pre_dock_process,
+            # 진행상황 로그(_log_manual_phase_state_once_per_second)가 pre_dock 잔여거리를
+            # 찍을 수 있도록 같은 키 이름으로 넣어 둔다.
+            "pre_dock_pose": pre_dock_process.pre_dock_pose,
+            "carrying_load": initial_carrying_load,
+            "fine_approach_start_time": self.get_clock().now(),
+            "fine_approach_args": {
+                "namespace": namespace,
+                "robot": robot,
+                "blocker": blocker,
+                "pre_dock_process": pre_dock_process,
+                "reason": reason,
+                "lift_target_position": lift_target_position,
+                "initial_carrying_load": initial_carrying_load,
+                "post_reverse_stage": post_reverse_stage,
+            },
+        }
+        # 로봇별 도킹 슬롯에 등록(전역 1개가 아니라 네임스페이스별).
+        self._docking_states[namespace] = self._docking_state
+        self._log_robot_info(
+            namespace,
+            "Nav2 stopped %.3f m from pre_dock (%.3f, %.3f). Fine-approaching manually to within %.3f m before docking."
+            % (
+                gap,
+                pre_dock_process.pre_dock_pose.x,
+                pre_dock_process.pre_dock_pose.y,
+                self.pre_dock_fine_approach_tolerance,
+            ),
+        )
+
+    def _pre_dock_fine_approach_step(
+        self, current_pose: tuple[float, float, float]
+    ) -> None:
+        if self._docking_state is None:
+            return
+        namespace = self._docking_state["namespace"]
+        pre_dock_process = self._docking_state["pre_dock_process"]
+        target = pre_dock_process.pre_dock_pose
+        current_x, current_y, current_yaw = current_pose
+        delta_x = target.x - current_x
+        delta_y = target.y - current_y
+        distance = math.hypot(delta_x, delta_y)
+
+        elapsed = (
+            self.get_clock().now() - self._docking_state["fine_approach_start_time"]
+        ).nanoseconds / 1e9
+        timed_out = elapsed >= self.pre_dock_fine_approach_timeout_sec
+
+        if distance <= self.pre_dock_fine_approach_tolerance or timed_out:
+            self._publish_stop(namespace)
+            self._log_robot_info(
+                namespace,
+                "Fine approach finished: residual=%.3f m elapsed=%.2fs timed_out=%s. Starting docking."
+                % (distance, elapsed, timed_out),
+            )
+            args = self._docking_state["fine_approach_args"]
+            self._docking_state = None
+            self._start_docking_from_current_pose(
+                current_pose=current_pose, skip_fine_approach=True, **args
+            )
+            return
+
+        # 남은 거리가 짧으므로 전/후진 중 회전이 적은 쪽을 고른다(180° 제자리 회전 회피).
+        bearing = math.atan2(delta_y, delta_x)
+        forward_error = self._normalize_angle(bearing - current_yaw)
+        if abs(forward_error) <= math.pi / 2.0:
+            direction = 1.0
+            yaw_error = forward_error
+        else:
+            direction = -1.0
+            yaw_error = self._normalize_angle(bearing + math.pi - current_yaw)
+
+        max_angular = self.pre_dock_fine_approach_max_angular_speed
+        angular_z = max(
+            -max_angular,
+            min(max_angular, self.pre_dock_fine_approach_heading_gain * yaw_error),
+        )
+        if abs(yaw_error) > self.pre_dock_fine_approach_align_tolerance:
+            # 아직 방향이 많이 어긋남 → 제자리 회전만.
+            linear_x = 0.0
+        else:
+            linear_x = direction * min(
+                self.pre_dock_fine_approach_speed,
+                # 목표 근처에서 자연 감속(1초 안에 도달할 속도로 캡).
+                max(distance, self.pre_dock_fine_approach_tolerance),
+            )
+        self._publish_cmd_vel(namespace, linear_x, angular_z)
 
     def _start_docking_from_current_pose(
         self,
@@ -3444,7 +5100,30 @@ class CapstoneTaskPlanner(Node):
         lift_target_position: float | None = None,
         initial_carrying_load: bool = False,
         post_reverse_stage: str | None = None,
+        skip_fine_approach: bool = False,
     ) -> None:
+        # Nav2 가 xy_goal_tolerance 안에서 멈춰 pre_dock 과 어긋나 있으면, 먼저 정확한
+        # pre_dock 좌표까지 수동으로 기어간 뒤(_pre_dock_fine_approach_step) 여기로
+        # 되돌아온다. 모든 도킹 진입점이 이 함수를 거치므로 훅이 한 곳이면 충분하다.
+        if not skip_fine_approach and self.pre_dock_fine_approach_enabled:
+            gap = math.hypot(
+                pre_dock_process.pre_dock_pose.x - current_pose[0],
+                pre_dock_process.pre_dock_pose.y - current_pose[1],
+            )
+            if gap > self.pre_dock_fine_approach_tolerance:
+                self._start_pre_dock_fine_approach(
+                    namespace=namespace,
+                    robot=robot,
+                    blocker=blocker,
+                    pre_dock_process=pre_dock_process,
+                    current_pose=current_pose,
+                    reason=reason,
+                    lift_target_position=lift_target_position,
+                    initial_carrying_load=initial_carrying_load,
+                    post_reverse_stage=post_reverse_stage,
+                    gap=gap,
+                )
+                return
         if (
             self._mission_state is not None
             and namespace == self._mission_state.get("amr1_namespace")
@@ -3563,6 +5242,8 @@ class CapstoneTaskPlanner(Node):
             "carrying_load": initial_carrying_load,
             "post_reverse_stage": post_reverse_stage,
         }
+        # 로봇별 도킹 슬롯에 등록(전역 1개가 아니라 네임스페이스별).
+        self._docking_states[namespace] = self._docking_state
 
     def _pre_turn_forward_step(self, current_pose: tuple[float, float, float]) -> None:
         """Pre-dock 제자리 회전 — 일정 속도 + 5° 정지 (사용자 요청).
@@ -3587,7 +5268,8 @@ class CapstoneTaskPlanner(Node):
             self._log_robot_info(
                 namespace,
                 "Pre-dock heading alignment finished at current=(%.3f, %.3f, %.3f) "
-                "(|yaw_error|=%.4f ≤ tol=%.4f). Starting pallet-axis docking immediately."
+                "(|yaw_error|=%.4f ≤ tol=%.4f). Holding for the pre-dock stop check "
+                "before pallet-axis docking."
                 % (
                     current_x,
                     current_y,
@@ -3596,8 +5278,18 @@ class CapstoneTaskPlanner(Node):
                     self.pre_turn_heading_stop_tolerance,
                 ),
             )
-            self._docking_state["phase"] = "dock"
-            self._dock_forward_step(current_pose)
+            # ★ 2026-08-03: 회전 완료 → **start_settle 로 넘긴다**(예전에는 곧바로 dock).
+            # _start_settle_step 은 이미 완성돼 있었지만 `phase = "start_settle"` 대입이
+            # 코드 어디에도 없어 한 번도 실행되지 않는 죽은 단계였다(로그 출현 0건).
+            # 그래서 제자리 회전 직후의 잔여 각속도와 회전 중 밀린 위치를 그대로 안고
+            # 1.2 m/s 로 출발했다. 실측(E_01): fine approach 는 residual 0.002 m 로
+            # 정확히 끝났는데 dock 시작 위치가 pre_dock 보다 y 로 +7.7 cm 밀려 있었고,
+            # cross 오차가 +0.077 → +0.014 → -0.062 로 부호를 바꾸며 흔들려 각속도가
+            # B 라인의 2배(0.240)까지 올라갔다 — 접근 중 좌우로 넘나들다 팔레트에 접촉.
+            # start_settle 은 x/y/yaw 세 값이 모두 임계(0.005 m / 0.005 rad) 안에서
+            # 1.0 초 연속 유지돼야 통과시키므로, 정지와 자세를 함께 보증한다.
+            self._docking_state["phase"] = "start_settle"
+            self._start_settle_step()
             return
 
         # 정지마찰 안 깬 상태: 기존 rotation_step (boost ramp 0.7→2.0) 사용.
@@ -3705,6 +5397,58 @@ class CapstoneTaskPlanner(Node):
             ),
         )
 
+    def _dock_entry_realign_step(self, current_pose: tuple[float, float, float]) -> None:
+        """도킹 진입 직전 **미세 회전** 재조정. 목표 자세에 들면 start_settle 로 복귀한다.
+
+        속도는 lift 직전 정렬과 같은 상수 각속도(`lift_align_rotation_speed`,
+        0.0582 rad/s)를 쓴다. 이 속도의 관성 코스트는 w^2/(2*acc_lim_theta) = 0.03° 라
+        `dock_entry_align_tolerance`(1.5°) 안에 자연히 들어온다. pre_turn_forward 의
+        1.1 rad/s 는 코스트만 10.8° 라 어떤 허용치로도 맞출 수 없다 — 그래서 거친 회전
+        뒤에 이 미세 단계를 한 번 더 두는 구조다.
+
+        복귀 후 start_settle 이 정지와 자세를 다시 검증하므로, 필요하면 재조정이
+        반복된다(`dock_entry_align_max_retries` 로 상한).
+        """
+        namespace = self._docking_state["namespace"]
+        target_heading = self._docking_state.get("target_heading")
+        if target_heading is None:
+            self._docking_state["phase"] = "start_settle"
+            return
+        yaw_error = self._normalize_angle(target_heading - current_pose[2])
+        if abs(yaw_error) <= self.dock_entry_align_tolerance:
+            self._log_robot_info(
+                namespace,
+                "Dock entry re-align finished: yaw_error=%.4f rad (%.2f°) within "
+                "tol %.2f°. Re-checking the stop hold before docking."
+                % (
+                    yaw_error,
+                    math.degrees(yaw_error),
+                    math.degrees(self.dock_entry_align_tolerance),
+                ),
+            )
+            self._publish_stop(namespace)
+            self._docking_state["phase"] = "start_settle"
+            return
+        now = self.get_clock().now()
+        last_log = self._docking_state.get("last_dock_entry_realign_log_time")
+        if last_log is None or (now - last_log).nanoseconds / 1e9 >= 1.0:
+            self._docking_state["last_dock_entry_realign_log_time"] = now
+            self._log_robot_info(
+                namespace,
+                "Dock entry re-align: yaw=%.3f target=%.3f error=%.4f rad (%.2f°) "
+                "rotating at %.4f rad/s."
+                % (
+                    current_pose[2],
+                    target_heading,
+                    yaw_error,
+                    math.degrees(yaw_error),
+                    self.lift_align_rotation_speed,
+                ),
+            )
+        self._publish_cmd_vel(
+            namespace, 0.0, math.copysign(self.lift_align_rotation_speed, yaw_error)
+        )
+
     def _start_settle_step(self) -> None:
         """Pre-dock 정렬 후 dock 진입 전에 1초간 완전 정지 검증.
 
@@ -3769,6 +5513,50 @@ class CapstoneTaskPlanner(Node):
         elapsed_stable = (now - stable_since).nanoseconds / 1e9
         if elapsed_stable < self.start_settle_pose_stable_duration_sec:
             return
+
+        # ★ 2026-08-03: 정지가 확인됐으면 **맞게 멈췄는지**를 다시 본다.
+        # 이 단계는 원래 안정성(직전 샘플 대비 변화량)만 검사했다. 기준점이 매 틱 현재
+        # 위치로 갱신되므로 "축 기준으로 맞는 자세인가"는 판정 대상이 아니었고, 그 결과
+        # pre_turn_forward(최대 1.1 rad/s, 관성 코스트 10.8°)의 오버슈트를 그대로
+        # 통과시켰다. 실측(E_01): 회전 완료 0.9° → 정지 후 6.6° → 2.5 m 진입에서 횡방향
+        # 29 cm 이탈 → 팔레트 바퀴 충돌.
+        # 여기서 축 기준 오차가 허용치를 넘으면 미세 회전으로 재조정한 뒤 다시 이 단계로
+        # 돌아와 정지·자세를 재검증한다(재조정 속도는 lift_align 과 동일해 코스트 0.03°).
+        target_heading = self._docking_state.get("target_heading")
+        if target_heading is not None:
+            entry_yaw_error = self._normalize_angle(target_heading - current_pose[2])
+            retries = self._docking_state.get("dock_entry_realign_count", 0)
+            if abs(entry_yaw_error) > self.dock_entry_align_tolerance:
+                if retries < self.dock_entry_align_max_retries:
+                    self._docking_state["dock_entry_realign_count"] = retries + 1
+                    self._docking_state["phase"] = "dock_entry_realign"
+                    # 다음 settle 을 위해 안정성 상태를 비운다.
+                    self._docking_state["start_settle_ref_pose"] = None
+                    self._docking_state["start_settle_stable_since"] = None
+                    self._docking_state["start_settle_last_reset_log_time"] = None
+                    self._log_robot_info(
+                        namespace,
+                        "Pre-dock stop hold: stopped but MISALIGNED "
+                        "(yaw_error=%.4f rad = %.2f° > tol=%.4f rad = %.2f°). "
+                        "Re-aligning with the fine rotation speed (attempt %d/%d)."
+                        % (
+                            entry_yaw_error,
+                            math.degrees(entry_yaw_error),
+                            self.dock_entry_align_tolerance,
+                            math.degrees(self.dock_entry_align_tolerance),
+                            retries + 1,
+                            self.dock_entry_align_max_retries,
+                        ),
+                    )
+                    self._publish_stop(namespace)
+                    return
+                self._log_robot_warning(
+                    namespace,
+                    "Pre-dock stop hold: still misaligned (yaw_error=%.2f°) after %d "
+                    "re-align attempts. Proceeding with docking anyway to avoid a stall — "
+                    "expect a larger cross-track error during the approach."
+                    % (math.degrees(entry_yaw_error), retries),
+                )
 
         # 1초 안정 검증 완료 - dock 진입
         self._log_robot_info(
@@ -3844,10 +5632,8 @@ class CapstoneTaskPlanner(Node):
 
         base_heading = self._docking_state["target_heading"]
         axis_heading = base_heading
-        heading_correction = math.atan(
-            self.dock_cross_track_heading_gain * cross_track_error
-        )
         axis_error = self._normalize_angle(axis_heading - current_yaw)
+        # heading_correction 은 linear_x(전진속도) 확정 후 아래에서 예측(lead) 항으로 계산.
 
         near_blocker = along_remaining <= self.dock_line_acquire_distance
         axis_lock_active = (
@@ -3886,6 +5672,17 @@ class CapstoneTaskPlanner(Node):
         linear_x = min(linear_x, ramped_max_speed)
         if along_remaining <= self.dock_creep_distance:
             linear_x = min(linear_x, self.dock_creep_speed)
+        # 예측(lead) 항: 현재 전진속도·정렬오차로 lookahead 후 cross 를 추정한다. 이미
+        # 정렬선으로 수렴 중이면(cross_rate 가 cross 반대부호) predicted_cross < cross →
+        # 보정을 미리 줄여 오버슈트/진동(hunting)을 감쇠한다. lookahead=0 이면 기존 순수 P.
+        #   dC/dt = -v·sin(axis_error)  (cross축=(-dy,dx), 전진속도 v·(cos,sin) 기하 유도)
+        cross_rate = -linear_x * math.sin(axis_error)
+        predicted_cross = (
+            cross_track_error + cross_rate * self.dock_cross_track_lookahead_sec
+        )
+        heading_correction = math.atan(
+            self.dock_cross_track_heading_gain * predicted_cross
+        )
         heading_limit = self.dock_cross_track_heading_limit
         angular_gain = self.dock_on_move_heading_gain
         angular_limit = self.dock_on_move_max_angular_speed
@@ -3951,10 +5748,39 @@ class CapstoneTaskPlanner(Node):
         self._docking_state["pre_lift_stop_start_time"] = None
         self._lift_align_step(current_pose)
 
+    def _resolve_lift_align_target_heading(
+        self, target_heading: float, current_yaw: float
+    ) -> float:
+        """포크 양방향 삽입을 허용할 때 target_heading 을 현재 yaw 에 가까운 축(±pi)으로 스냅.
+
+        드롭 당시와 180° 반대로 진입해도 유효한 경우, 단일 heading 비교로는 yaw_error≈pi 가
+        되어 **180° 제자리 회전을 시도**한다. 그 회전은 오래 걸리고(고정 순항속도에서 수십 초),
+        정지마찰 돌파 부스트를 크게 물려 거칠게 돌며, 팔레트 바퀴와 충돌할 위험도 있다.
+        flip 이 허용되면 target_heading 과 target_heading+pi 중 현재 yaw 에 가까운 쪽을
+        목표로 삼아 그 회전을 없앤다.
+
+        One_AMR 에서 가져왔다. **전역 파라미터와 docking_state 플래그가 모두 켜졌을 때만**
+        적용된다 — 아직 v4_2 에서 allow_lift_flip 을 켜는 지점은 없으므로 현재는 항상
+        target_heading 을 그대로 돌려준다(기존 동작 보존). 어느 도킹 케이스가 양방향 삽입이
+        유효한지 확인한 뒤 해당 지점에서 켤 것.
+        """
+        if not self.lift_align_allow_flip:
+            return target_heading
+        if not (self._docking_state or {}).get("allow_lift_flip"):
+            return target_heading
+        flipped = self._normalize_angle(target_heading + math.pi)
+        if abs(self._normalize_angle(flipped - current_yaw)) < abs(
+            self._normalize_angle(target_heading - current_yaw)
+        ):
+            return flipped
+        return target_heading
+
     def _lift_align_step(self, current_pose: tuple[float, float, float]) -> None:
         namespace = self._docking_state["namespace"]
         _, _, current_yaw = current_pose
-        target_heading = self._docking_state["target_heading"]
+        target_heading = self._resolve_lift_align_target_heading(
+            self._docking_state["target_heading"], current_yaw
+        )
         lift_target_position = self._docking_state.get(
             "lift_target_position",
             self.lift_target_position,
@@ -3989,13 +5815,13 @@ class CapstoneTaskPlanner(Node):
             self._publish_stop(namespace)
             self._log_robot_info(
                 namespace,
-                "Lift alignment finished for %s at yaw=%.3f target=%.3f within strict completion tolerance %.3f. Waiting for %.1fs of stable stop before commanding the lift."
+                "Lift alignment finished for %s at yaw=%.3f target=%.3f within strict completion tolerance %.3f. Waiting for %.1fs of continuous yaw stillness before commanding the lift."
                 % (
                     lift_action_label,
                     current_yaw,
                     target_heading,
                     self.lift_align_completion_tolerance,
-                    self.lift_settle_sec,
+                    self.lift_stillness_confirm_sec,
                 ),
             )
             if (
@@ -4011,24 +5837,111 @@ class CapstoneTaskPlanner(Node):
             self._docking_state["phase"] = "settle"
             self._docking_state["settle_reference_pose"] = current_pose
             self._docking_state["settle_stable_since"] = self.get_clock().now()
+            # per-tick yaw 무변화 검사 기준 시드 + 리셋 로그 스로틀 초기화.
+            self._docking_state["settle_prev_pose"] = current_pose
+            self._docking_state["settle_last_reset_log_time"] = None
+            self._reset_lift_align_stall_state()
             return
 
-        carrying_load = bool(self._docking_state.get("carrying_load"))
-        lift_align_max = (
-            self.lift_align_loaded_max_angular_speed
-            if carrying_load
-            else self.lift_align_max_angular_speed
+        # ★ One_AMR 기준 통일(2026-07-30). lift_align 을 일정 각속도
+        # (YAML lift_align_rotation_speed, 20°/6초 ≈ 0.0582 rad/s)로 구동한다.
+        # 브레이크/floor/정지마찰 돌파 부스트가 얽힌 _run_forward_in_place_rotation_step
+        # 을 우회하고 상수 속도를 직접 발행한다(적재·무적재 동일). 완료 판정은 위쪽의
+        # lift_align_completion_tolerance 게이트가 담당하므로 별도 감속이 필요 없다.
+        angular_z = math.copysign(self.lift_align_rotation_speed, yaw_error)
+        angular_z = self._apply_lift_align_stall_boost(namespace, current_yaw, angular_z)
+        self._publish_cmd_vel(namespace, 0.0, angular_z)
+
+    def _reset_lift_align_stall_state(self) -> None:
+        """lift_align 정체 감지 상태 초기화. lift_align 을 벗어날 때마다 호출."""
+        if self._docking_state is None:
+            return
+        for key in (
+            "lift_align_stall_prev_yaw",
+            "lift_align_stall_since",
+            "lift_align_stall_speed",
+            "lift_align_stall_log_time",
+        ):
+            self._docking_state.pop(key, None)
+
+    def _apply_lift_align_stall_boost(
+        self, namespace: str, current_yaw: float, angular_z: float
+    ) -> float:
+        """lift_align 이 정지마찰에 걸려 안 돌면 각속도를 단계적으로 올린다.
+
+        ★ 2026-08-07: lift_align 은 게인·브레이크·돌파 부스트를 전부 우회하고
+        lift_align_rotation_speed(0.0873 rad/s = 5.0°/s) 상수만 발행한다. 그런데 이
+        값이 Isaac 차동구동의 정지마찰 돌파 임계 근처라, 남은 오차가 1~2° 밖에
+        안 되는데도 로봇이 물리적으로 한 발짝도 못 도는 사례가 반복됐다.
+        속도 지령이 낮다 → 토크가 부족하다 → 안 움직인다 → 오차 그대로라 같은 낮은
+        지령이 다시 나간다, 로 빠져나올 수 없는 고리가 된다.
+        실측:
+          - 2026-07-31 이전(0.0582 = 3.33°/s): 남은 오차 1.8°, 210초 정지, 6회 중 4회 실패
+            → 0.0873 로 1.5배 올려 완화했으나 임계 근처라 재발
+          - 2026-08-07 One_AMR 4주문 2회차: 남은 오차 1.83°(완료까지 1.03°만 남음),
+            angular=0.087 을 206초 발행, current_yaw 가 소수 셋째 자리까지 불변
+          - 같은 원인으로 3주문 10회 중 4회차 실패
+        상수를 더 올리는 대신(또 임계 근처면 재발하고, 완료 임계가 0.8°로 촘촘해
+        overshoot 위험) **안 도는 게 관측될 때만** 올린다. yaw 가 다시 움직이는 순간
+        기본 속도로 되돌리므로 정지마찰만 깨고 정밀도는 그대로 유지된다.
+
+        정체 판정은 'yaw 변화 < epsilon 이 stall_sec 연속'이다. AMCL update_min_a 가
+        0.5°(0.0087 rad)이고 기본 속도가 5°/s 라 정상 회전 중에는 0.1초마다 pose 가
+        갱신된다 — epsilon(0.2°)보다 크므로 오탐하지 않는다. 반대로 로봇이 완전히
+        멈추면 AMCL 이 발행을 멈춰 yaw 가 그대로 굳으므로 확실히 잡힌다.
+        """
+        if self._docking_state is None or self.lift_align_stall_detect_sec <= 0.0:
+            return angular_z
+        base = abs(self.lift_align_rotation_speed)
+        ceiling = max(base, self.in_place_breakaway_lift_align_static_max_angular_speed)
+        now = self.get_clock().now()
+        prev_yaw = self._docking_state.get("lift_align_stall_prev_yaw")
+        stall_since = self._docking_state.get("lift_align_stall_since")
+        speed = self._docking_state.get("lift_align_stall_speed")
+        if prev_yaw is None or stall_since is None or speed is None:
+            # 이 lift_align 진입의 첫 틱 — 기준만 심고 기본 속도로 나간다.
+            self._docking_state["lift_align_stall_prev_yaw"] = current_yaw
+            self._docking_state["lift_align_stall_since"] = now
+            self._docking_state["lift_align_stall_speed"] = base
+            return angular_z
+
+        moved = (
+            abs(self._normalize_angle(current_yaw - float(prev_yaw)))
+            >= self.lift_align_stall_yaw_epsilon
         )
-        self._run_forward_in_place_rotation_step(
-            namespace=namespace,
-            phase="lift_align",
-            current_pose=current_pose,
-            target_heading=target_heading,
-            stop_tolerance=self.lift_align_tolerance,
-            gain=effective_gain,
-            max_speed=lift_align_max,
-            reason="Final in-place heading alignment before %s" % lift_action_label,
-        )
+        if moved:
+            # 돌기 시작했다 → 부스트 해제. 남은 미세 정렬은 기본 속도로 한다.
+            if speed > base:
+                self._log_robot_info(
+                    namespace,
+                    "lift_align started rotating again; dropping the stall boost "
+                    "%.4f -> %.4f rad/s (%.2f -> %.2f deg/s)."
+                    % (speed, base, math.degrees(speed), math.degrees(base)),
+                )
+            speed = base
+            self._docking_state["lift_align_stall_since"] = now
+        elif (now - stall_since).nanoseconds / 1e9 >= self.lift_align_stall_detect_sec:
+            boosted = min(speed * self.lift_align_stall_boost_scale, ceiling)
+            self._docking_state["lift_align_stall_since"] = now
+            if boosted > speed:
+                self._log_robot_info(
+                    namespace,
+                    "lift_align stalled for %.1fs with no yaw change (static friction). "
+                    "Boosting angular speed %.4f -> %.4f rad/s (%.2f -> %.2f deg/s, "
+                    "ceiling %.4f)."
+                    % (
+                        self.lift_align_stall_detect_sec,
+                        speed,
+                        boosted,
+                        math.degrees(speed),
+                        math.degrees(boosted),
+                        ceiling,
+                    ),
+                )
+            speed = boosted
+        self._docking_state["lift_align_stall_prev_yaw"] = current_yaw
+        self._docking_state["lift_align_stall_speed"] = speed
+        return math.copysign(speed, angular_z)
 
     def _compute_lift_align_heading_gain(self, yaw_error: float) -> float:
         min_gain = self.lift_align_heading_gain
@@ -4052,50 +5965,93 @@ class CapstoneTaskPlanner(Node):
             return
 
         now = self.get_clock().now()
+
+        # === 절대 yaw 재검증 (틀어진 채 리프트 방지) — One_AMR 기준 통일(2026-07-30) ===
+        # 아래 drift 검사는 'settle 기준점으로부터 얼마나 움직였나'만 보므로, lift_align 이
+        # 노이즈 낀 단발 샘플로 completion_tolerance 를 우연히 통과하면 틀어진 pose 가 그대로
+        # 기준점이 되어 그 상태로 리프트된다. 여기서 매 틱 최신 AMCL 로 target_heading 대비
+        # '절대' 오차를 다시 재서, 허용치를 넘으면 lift_align 으로 되돌려 재정렬한다.
+        # => settle 창 내내 target 대비 정렬을 유지해야만 리프트한다.
+        target_heading = self._docking_state.get("target_heading")
+        if target_heading is not None:
+            target_heading = self._resolve_lift_align_target_heading(
+                target_heading, current_pose[2]
+            )
+            abs_yaw_error = abs(self._normalize_angle(target_heading - current_pose[2]))
+            if abs_yaw_error > self.lift_align_settle_yaw_tolerance:
+                self._docking_state["phase"] = "lift_align"
+                self._docking_state["settle_reference_pose"] = None
+                self._docking_state["settle_stable_since"] = None
+                self._docking_state["settle_prev_pose"] = None
+                self._log_robot_info(
+                    namespace,
+                    "Settle yaw re-check FAILED: |target-yaw|=%.4f rad > settle tolerance %.4f rad. "
+                    "Returning to lift_align for re-correction instead of lifting misaligned."
+                    % (abs_yaw_error, self.lift_align_settle_yaw_tolerance),
+                )
+                self._lift_align_step(current_pose)
+                return
+
+        # === yaw 정지 게이트 ===
+        # 리프트 조건을 '위치가 안 움직임'이 아니라 'yaw 가 confirm_sec 동안 변함 없음'으로
+        # 판정한다. AMCL 만 있으므로(속도 데이터 없음) 연속 AMCL yaw 샘플 차이로 무운동을
+        # 추정한다. 창이 길어 AMCL 지연을 흡수한다 — 진입 시 아직 돌고 있으면 창 안에서
+        # AMCL 이 반영해 타이머가 리셋되고, 진짜로 멈춘 로봇만 연속 안정 샘플을 만든다.
         settle_reference_pose = self._docking_state.get("settle_reference_pose")
         settle_stable_since = self._docking_state.get("settle_stable_since")
         if settle_reference_pose is None or settle_stable_since is None:
             self._docking_state["settle_reference_pose"] = current_pose
             self._docking_state["settle_stable_since"] = now
+            self._docking_state["settle_prev_pose"] = current_pose
             return
 
-        settle_dx = current_pose[0] - settle_reference_pose[0]
-        settle_dy = current_pose[1] - settle_reference_pose[1]
-        settle_drift = math.hypot(settle_dx, settle_dy)
+        prev_pose = self._docking_state.get("settle_prev_pose") or current_pose
+        # (1) per-tick yaw 무변화: 직전 틱 대비 yaw 변화 (yaw-rate ≈ 0 프록시)
+        tick_dyaw = abs(self._normalize_angle(current_pose[2] - prev_pose[2]))
+        self._docking_state["settle_prev_pose"] = current_pose
+        # (2) 창 시작점 대비 yaw 누적 drift: per-tick 임계 밑으로 느리게 도는 creep 차단
         settle_yaw_drift = abs(
             self._normalize_angle(current_pose[2] - settle_reference_pose[2])
         )
+
         if (
-            settle_drift > self.lift_precheck_position_tolerance
+            tick_dyaw > self.lift_stillness_yaw_rate_tolerance
             or settle_yaw_drift > self.lift_precheck_yaw_tolerance
         ):
+            elapsed_so_far = (now - settle_stable_since).nanoseconds / 1e9
             self._docking_state["settle_reference_pose"] = current_pose
             self._docking_state["settle_stable_since"] = now
-            self._log_robot_info(
-                namespace,
-                "Lift precheck reset: drift=%.3f m yaw_drift=%.3f rad exceeded stop tolerances (%.3f m, %.3f rad). Waiting for a fresh stable stop."
-                % (
-                    settle_drift,
-                    settle_yaw_drift,
-                    self.lift_precheck_position_tolerance,
-                    self.lift_precheck_yaw_tolerance,
-                ),
-            )
+            last_reset_log = self._docking_state.get("settle_last_reset_log_time")
+            if last_reset_log is None or (now - last_reset_log).nanoseconds / 1e9 >= 1.0:
+                self._docking_state["settle_last_reset_log_time"] = now
+                self._log_robot_info(
+                    namespace,
+                    "Lift yaw-stillness reset (was %.2fs): tick_dyaw=%.4f rad yaw_drift=%.4f rad "
+                    "exceeded tol (%.4f rad / %.4f rad). yaw still changing — restarting %.1fs window."
+                    % (
+                        elapsed_so_far,
+                        tick_dyaw,
+                        settle_yaw_drift,
+                        self.lift_stillness_yaw_rate_tolerance,
+                        self.lift_precheck_yaw_tolerance,
+                        self.lift_stillness_confirm_sec,
+                    ),
+                )
             return
 
         elapsed = (now - settle_stable_since).nanoseconds / 1e9
-        if elapsed < self.lift_settle_sec:
+        if elapsed < self.lift_stillness_confirm_sec:
             return
 
         self._log_robot_info(
             namespace,
-            "Stable stop confirmed for %.1fs (drift=%.3f m yaw_drift=%.3f rad). Starting lift phase."
-            % (
-                self.lift_settle_sec,
-                settle_drift,
-                settle_yaw_drift,
-            ),
+            "Yaw stillness confirmed for %.1fs continuously (tick_dyaw=%.4f rad yaw_drift=%.4f rad). Starting lift phase."
+            % (self.lift_stillness_confirm_sec, tick_dyaw, settle_yaw_drift),
         )
+        self._docking_state["settle_reference_pose"] = None
+        self._docking_state["settle_stable_since"] = None
+        self._docking_state["settle_prev_pose"] = None
+        self._docking_state["settle_last_reset_log_time"] = None
         self._docking_state["phase"] = "lift"
         self._docking_state["last_lift_publish_time"] = None
         self._lift_step()
@@ -4197,7 +6153,50 @@ class CapstoneTaskPlanner(Node):
             if lifting_upward:
                 lift_complete = current_lift >= lift_completion_threshold
             else:
-                lift_complete = current_lift <= lower_completion_threshold
+                # ★ 2026-08-03: 하강(내려놓기) **이중 게이트** — One_AMR 과 동일화.
+                # 예전에는 current_lift <= threshold 하나만 봤다. 그런데 브리지의 하강은
+                # 2구간 램프(접촉 3.5s + 분리 1.0s)라 지령값이 0 에 닿은 뒤에도 실제 조인트는
+                # 계속 미세하게 내려온다. 그 사이에 로봇이 다음 동작으로 넘어가 버리면
+                # 마찰 50 으로 물린 포크가 팔레트를 끌어 흔들린다.
+                #   (1) 완전히 내려왔는가        : current_lift <= lower_completion_threshold
+                #   (2) 그 상태로 멈춰 있는가    : 연속 샘플 변화 < epsilon 이 still_sec 지속
+                fully_down = (
+                    current_lift is not None
+                    and current_lift <= lower_completion_threshold
+                )
+                if fully_down:
+                    prev_lift = self._docking_state.get("lift_lower_prev_position")
+                    still_since = self._docking_state.get("lift_lower_still_since")
+                    moving = (
+                        prev_lift is None
+                        or still_since is None
+                        or abs(current_lift - float(prev_lift))
+                        > self.lift_lower_settle_still_epsilon
+                    )
+                    if moving:
+                        # 아직 미세하게 움직이는 중(또는 첫 진입) → 정지 타이머 리셋
+                        still_since = now
+                        self._docking_state["lift_lower_still_since"] = now
+                    self._docking_state["lift_lower_prev_position"] = current_lift
+                    still_elapsed = (now - still_since).nanoseconds / 1e9
+                    lift_complete = still_elapsed >= self.lift_lower_settle_still_sec
+                    if not lift_complete:
+                        if last_log_time is None or (now - last_log_time).nanoseconds / 1e9 >= 1.0:
+                            self._log_robot_info(
+                                namespace,
+                                "Lift fully down (%.4f m <= %.4f m); waiting for %.2fs of stillness "
+                                "before moving (still for %.2fs so far)."
+                                % (
+                                    current_lift,
+                                    lower_completion_threshold,
+                                    self.lift_lower_settle_still_sec,
+                                    still_elapsed,
+                                ),
+                            )
+                else:
+                    # 아직 완전히 안 내려옴 → 정지 타이머/기준값 클리어
+                    self._docking_state["lift_lower_still_since"] = None
+                    self._docking_state["lift_lower_prev_position"] = None
             if lift_complete:
                 if (
                     is_amr1_relocation_lowering
@@ -4447,14 +6446,19 @@ class CapstoneTaskPlanner(Node):
                 # home before releasing manual control: that prevents the
                 # overshoot-into-wall failure when Nav2 receives a goal whose
                 # yaw points into the pallet line.
-                next_plan = self._next_order_plan_for_amr1()
-                if next_plan is not None:
+                if self._has_next_order():
+                    # Multi-order barrier: the SUPPORT AMR finished relocation.
+                    # Mark it idle and wait for the MAIN AMR to finish packing
+                    # before launching the next order (roles are re-assigned by
+                    # idle order at the barrier). This guarantees the two orders
+                    # never contend for the single _docking_state.
                     self.get_logger().info(
-                        "AMR1 returned to pre-dock after blocker re-placement. Next order queued — handing to Nav2."
+                        "AMR1 finished blocker re-placement (relocation reverse complete). "
+                        "Marking it idle at the order barrier."
                     )
                     self._manual_control_namespaces.discard(namespace)
                     self._docking_state = None
-                    self._advance_amr1_to_next_order_or_home(current_pose)
+                    self._mark_role_finished_and_dispatch(namespace, current_pose)
                     return
                 amr1_robot = self._mission_state.get("amr1_robot")
                 if amr1_robot is not None:
@@ -4530,14 +6534,11 @@ class CapstoneTaskPlanner(Node):
                     packing_pose.x - current_pose[0],
                 )
                 self._mission_state["amr2_packing_sent"] = True
-                self.get_logger().info(
-                    "AMR2 returned to pre-dock with target pallet. Sending Nav2 goal to PackingStation immediately from pre-dock at (%.3f, %.3f), yaw=%.3f."
-                    % (
-                        packing_pose.x,
-                        packing_pose.y,
-                        packing_heading,
-                    )
-                )
+                # 배달 대상을 네임스페이스별로 못 박는다 — 공유 컨텍스트가 다음 주문으로
+                # 먼저 교체돼도 _start_amr2_packing_post_sequence 가 이 값을 쓴다.
+                self._mission_state.setdefault("delivered_target_by_namespace", {})[
+                    namespace
+                ] = blocker
                 context = {
                     "stage": "amr2_packing_station",
                     "robot": robot,
@@ -4553,9 +6554,35 @@ class CapstoneTaskPlanner(Node):
                         pre_dock_yaw=packing_heading,
                     ),
                 }
-                self._manual_control_namespaces.discard(namespace)
-                self._docking_state = None
-                self._send_nav_goal(context)
+                # Nav2 로 바로 넘기지 않는다. 후진으로 나온 직후 MAIN 은 팔레트 열을
+                # 바라보고 있어, 그 자세에서 Nav2 가 목표를 받으면 첫 구간을 주행하며
+                # 방향을 트느라 pre_dock 주변에서 크게 돈다. 먼저 제자리에서
+                # PackingStation 쪽으로 정렬한 뒤 인계한다(AMR1 의 home_align 과 동일 패턴).
+                self.get_logger().info(
+                    "AMR2 returned to pre-dock with target pallet. Rotating in place toward "
+                    "PackingStation heading %.3f rad before Nav2 hand-off (station=(%.3f, %.3f))."
+                    % (
+                        packing_heading,
+                        packing_pose.x,
+                        packing_pose.y,
+                    )
+                )
+                self._docking_state["phase"] = "packing_align"
+                self._docking_state["packing_heading"] = packing_heading
+                self._docking_state["packing_context"] = context
+                self._docking_state["packing_align_start_time"] = self.get_clock().now()
+                # 회전 단계 진입 시 이전 페이즈의 정지마찰 돌파 상태를 반드시 비운다.
+                # 남아 있으면 새 회전이 breakaway 램프 없이 시작돼 제자리에서 멈춘다.
+                self._docking_state.pop("rotation_breakaway_phase", None)
+                self._docking_state.pop("rotation_breakaway_start_time", None)
+                self._docking_state.pop("rotation_breakaway_yaw", None)
+                self._set_robot_mission_state(
+                    namespace,
+                    "ALIGNING_TO_PACKING",
+                    "AMR2 returned to the shared pre_dock with the target pallet and is rotating "
+                    "in place to face the PackingStation before Nav2 takes over.",
+                )
+                self._packing_align_step(current_pose)
                 return
             self.get_logger().info(
                 "Reverse phase finished at pre-dock distance %.3f m. Docking sequence completed."
@@ -4651,6 +6678,10 @@ class CapstoneTaskPlanner(Node):
             )
             if self._mission_state is not None:
                 self._mission_state["amr2_packing_sent"] = True
+                # 배달 대상 고정 — 위 packing 디스패치와 같은 이유(공유 컨텍스트 조기 교체 대비).
+                self._mission_state.setdefault("delivered_target_by_namespace", {})[
+                    namespace
+                ] = blocker
             self.get_logger().info(
                 "AMR2 finished %.2f m packing backoff. Sending Nav2 goal to PackingStation at (%.3f, %.3f), yaw=%.3f."
                 % (
@@ -4681,6 +6712,71 @@ class CapstoneTaskPlanner(Node):
 
         ramped_speed = self._compute_ramped_reverse_speed("packing_backoff_ramp_start_time")
         self._publish_cmd_vel(namespace, -ramped_speed, angular_z)
+
+    def _packing_align_step(self, current_pose: tuple[float, float, float]) -> None:
+        """MAIN 을 pre_dock 에서 PackingStation 방향으로 제자리 회전시킨 뒤 Nav2 에 인계.
+
+        타겟을 들고 후진해 나온 직후 MAIN 은 팔레트 열을 향하고 있다. 그 자세로 Nav2
+        목표를 받으면 첫 구간에서 주행하며 방향을 트느라 pre_dock 주변을 크게 돈다.
+        여기서 먼저 정렬하면 Nav2 는 처음부터 목표 쪽을 향한 상태로 출발한다.
+
+        팔레트를 실은 상태이므로 `_run_forward_in_place_rotation_step` 이
+        `carrying_load` 를 보고 자동으로 감속 프로파일을 적용한다.
+        """
+        namespace = self._docking_state["namespace"]
+        target_heading = self._docking_state.get("packing_heading")
+        context = self._docking_state.get("packing_context")
+        if target_heading is None or context is None:
+            # 정렬에 필요한 정보가 없으면 기존 동작(즉시 인계)으로 안전하게 되돌아간다.
+            self._manual_control_namespaces.discard(namespace)
+            self._docking_state = None
+            if context is not None:
+                self._send_nav_goal(context)
+            return
+
+        current_yaw = current_pose[2]
+        yaw_error = self._normalize_angle(target_heading - current_yaw)
+
+        start_time = self._docking_state.get("packing_align_start_time")
+        elapsed = 0.0
+        if start_time is not None:
+            elapsed = (self.get_clock().now() - start_time).nanoseconds / 1e9
+        timed_out = elapsed >= self.packing_heading_align_timeout_sec
+
+        if abs(yaw_error) <= self.packing_heading_align_stop_tolerance or timed_out:
+            self._publish_stop(namespace)
+            self._log_robot_info(
+                namespace,
+                "PackingStation alignment %s at yaw=%.3f (target=%.3f, |error|=%.3f rad, "
+                "elapsed=%.2fs). Handing off to Nav2 for the PackingStation leg."
+                % (
+                    "timed out" if timed_out else "finished",
+                    current_yaw,
+                    target_heading,
+                    abs(yaw_error),
+                    elapsed,
+                ),
+            )
+            self._record_amr_phase(
+                "amr2",
+                "packing_align_complete",
+                "AMR2 finished rotating toward the PackingStation at the shared pre_dock.",
+            )
+            self._manual_control_namespaces.discard(namespace)
+            self._docking_state = None
+            self._send_nav_goal(context)
+            return
+
+        self._run_forward_in_place_rotation_step(
+            namespace=namespace,
+            phase="packing_align",
+            current_pose=current_pose,
+            target_heading=target_heading,
+            stop_tolerance=self.stay_align_brake_tolerance,
+            gain=self.stay_align_heading_gain,
+            max_speed=self.stay_align_max_angular_speed,
+            reason="Align in place at pre_dock toward PackingStation before Nav2",
+        )
 
     def _home_align_step(self, current_pose: tuple[float, float, float]) -> None:
         """Rotate AMR1 in place at the shared pre_dock toward its home heading.
@@ -4897,7 +6993,113 @@ class CapstoneTaskPlanner(Node):
             self._lift_trigger_publishers[namespace] = publisher
         return publisher
 
+    def _peer_pose_for_guard(self, namespace: str):
+        """상대 로봇의 신뢰 가능한 최신 pose. 없거나 오래됐으면 None."""
+        for other in NAV2_NAMESPACE_BY_ROBOT.values():
+            if other == namespace:
+                continue
+            pose = self._latest_amcl_pose_by_namespace.get(other)
+            if pose is None:
+                continue
+            stamped = self._latest_amcl_pose_time_by_namespace.get(other)
+            if stamped is not None:
+                age = (self.get_clock().now() - stamped).nanoseconds / 1e9
+                if age > self.peer_guard_pose_timeout_sec:
+                    # pose 가 얼어붙은 상태 → 위치를 믿을 수 없다. 가드를 끄지 말고
+                    # 마지막 위치로 보수적으로 판정한다(과거 회차에서 AMCL 이 실제로 멈춤).
+                    return pose
+            return pose
+        return None
+
+    def _apply_peer_proximity_guard(
+        self, namespace: str, linear_x: float, angular_z: float
+    ) -> tuple[float, float]:
+        """상대 footprint 에 가까워지는 명령이면 전진 성분을 막는다.
+
+        멀어지는 명령은 항상 통과시킨다 — 양쪽을 무조건 세우면 서로 빠져나가지 못해
+        영구 정지한다. 회전은 완전히 막지 않고 상한만 건다(제자리 회전으로 탈출해야 하는
+        국면이 있다).
+        """
+        if not self.peer_guard_enabled:
+            return linear_x, angular_z
+        own_pose = self._latest_amcl_pose_by_namespace.get(namespace)
+        peer_pose = self._peer_pose_for_guard(namespace)
+        if own_pose is None or peer_pose is None:
+            return linear_x, angular_z
+
+        clearance = rect_clearance(own_pose, peer_pose, self.robot_footprint)
+        was_active = self._peer_guard_active.get(namespace, False)
+        # ★ 2026-08-10: 정지거리를 **명령 속도에 연동**한다.
+        # 상수 0.35 m 는 저속 도킹용이라 stay_reverse(reverse_speed 1.2 m/s)의 제동거리
+        # (실측 0.72 m)를 못 덮었고, 가드가 걸린 뒤에도 관성으로 0.72 m 더 나아가 0.18 m
+        # 관통 → 양쪽 명령이 영구 차단되는 데드락으로 이어졌다(회차 20, 362 초).
+        # 그렇다고 상수를 올리면 정상 최소 clearance(0.526 m)를 넘어 도킹마다 오발동한다.
+        brake_clearance = (
+            abs(linear_x) * self.peer_guard_brake_time_sec + self.peer_guard_brake_margin
+        )
+        stop_clearance = max(self.peer_guard_stop_clearance, brake_clearance)
+        # 히스테리시스 간격(기본 0.15 m)은 유지한 채 같이 밀어올린다.
+        resume_clearance = stop_clearance + max(
+            0.0, self.peer_guard_resume_clearance - self.peer_guard_stop_clearance
+        )
+        threshold = resume_clearance if was_active else stop_clearance
+        if clearance > threshold:
+            if was_active:
+                self._peer_guard_active[namespace] = False
+                self._log_robot_info(
+                    namespace,
+                    "Peer guard released: footprint clearance %.3f m > %.3f m."
+                    % (clearance, threshold),
+                )
+            return linear_x, angular_z
+
+        # 명령을 짧게 적분해 "가까워지는가"를 판정한다(유니사이클).
+        dt = self.peer_guard_predict_horizon_sec
+        predicted_yaw = self._normalize_angle(own_pose[2] + angular_z * dt)
+        predicted = (
+            own_pose[0] + linear_x * math.cos(own_pose[2]) * dt,
+            own_pose[1] + linear_x * math.sin(own_pose[2]) * dt,
+            predicted_yaw,
+        )
+        predicted_clearance = rect_clearance(predicted, peer_pose, self.robot_footprint)
+        if predicted_clearance >= clearance:
+            return linear_x, angular_z  # 멀어지거나 유지 → 통과
+
+        guarded_angular = max(
+            -self.peer_guard_max_angular_speed,
+            min(self.peer_guard_max_angular_speed, angular_z),
+        )
+        self._peer_guard_active[namespace] = True
+        now = self.get_clock().now()
+        last_log = self._peer_guard_last_log_time.get(namespace)
+        if last_log is None or (now - last_log).nanoseconds / 1e9 >= 1.0:
+            self._peer_guard_last_log_time[namespace] = now
+            self._log_robot_info(
+                namespace,
+                "Peer guard: footprint clearance %.3f m <= %.3f m and the command closes it "
+                "(predicted %.3f m). Blocking linear %.3f -> 0.000, angular %.3f -> %.3f."
+                % (
+                    clearance,
+                    threshold,
+                    predicted_clearance,
+                    linear_x,
+                    angular_z,
+                    guarded_angular,
+                ),
+            )
+        return 0.0, guarded_angular
+
     def _publish_cmd_vel(self, namespace: str, linear_x: float, angular_z: float) -> None:
+        # ★ 플래너가 내보내는 모든 수동 명령이 지나는 유일한 지점이다. 회차가 끊긴
+        # 상태(abort/발산 가드)에서는 근접 가드보다 먼저, 무조건 0 으로 눌러야 한다 —
+        # 상위에서 _publish_stop 을 걸어도 0.05 s 주기 도킹 타이머가 곧바로 덮어쓴다.
+        if self._motion_inhibited or any(self._amcl_guard_tripped.values()):
+            linear_x = 0.0
+            angular_z = 0.0
+        else:
+            linear_x, angular_z = self._apply_peer_proximity_guard(
+                namespace, linear_x, angular_z
+            )
         publisher = self._get_cmd_vel_publisher(namespace)
         msg = Twist()
         msg.linear.x = linear_x
@@ -5055,10 +7257,13 @@ class CapstoneTaskPlanner(Node):
             )
             yaw_error = self._normalize_angle(target_yaw - current_pose[2])
             mission_state = self._get_robot_mission_state(namespace)
-            phase = "manual_docking" if (
-                self._docking_state is not None
-                and self._docking_state.get("namespace") == namespace
-            ) else "nav2_pre_dock"
+            # 임시 포인터(_docking_state)가 아니라 로봇별 슬롯을 본다 — 이 로그는
+            # _coordination_step 에서도 불리므로 포인터가 다른 로봇에 묶여 있을 수 있다.
+            phase = (
+                "manual_docking"
+                if namespace in self._docking_states
+                else "nav2_pre_dock"
+            )
             self.get_logger().info(
                 "%s tracking for %s: state=%s phase=%s current=(%.3f, %.3f, %.3f) target=(%.3f, %.3f, %.3f) distance=%.3f yaw_error=%.3f"
                 % (
@@ -5156,13 +7361,15 @@ class CapstoneTaskPlanner(Node):
             ),
         )
 
-    def _get_active_phase_target_heading(self) -> float | None:
-        if self._docking_state is None:
+    def _get_active_phase_target_heading(self, docking_state: dict | None = None) -> float | None:
+        """docking_state 를 주면 그 로봇 기준, 안 주면 현재 바인딩된 임시 포인터 기준."""
+        state = self._docking_state if docking_state is None else docking_state
+        if state is None:
             return None
-        phase = self._docking_state.get("phase")
+        phase = state.get("phase")
         if phase == "stay_align":
-            return self._docking_state.get("stay_zone_heading")
-        return self._docking_state.get("target_heading")
+            return state.get("stay_zone_heading")
+        return state.get("target_heading")
 
     def _log_manual_rotation_once_per_second(
         self,
@@ -5227,20 +7434,22 @@ class CapstoneTaskPlanner(Node):
         )
 
     def _log_manual_cmd_publish(self, namespace: str, linear_x: float, angular_z: float) -> None:
-        if self._docking_state is None or self._docking_state.get("namespace") != namespace:
+        # 로봇별 슬롯에서 조회한다(임시 포인터는 다른 로봇에 묶여 있을 수 있음).
+        docking_state = self._docking_states.get(namespace)
+        if docking_state is None:
             return
 
         now = self.get_clock().now()
         current_pose = self._latest_amcl_pose_by_namespace.get(namespace)
-        phase = self._docking_state.get("phase", "unknown")
-        target_heading = self._get_active_phase_target_heading()
-        blocker = self._docking_state.get("blocker")
+        phase = docking_state.get("phase", "unknown")
+        target_heading = self._get_active_phase_target_heading(docking_state)
+        blocker = docking_state.get("blocker")
         blocker_x = float("nan") if blocker is None else blocker.pose.x
         blocker_y = float("nan") if blocker is None else blocker.pose.y
 
-        last_log_time = self._docking_state.get("last_manual_cmd_log_time")
+        last_log_time = docking_state.get("last_manual_cmd_log_time")
         if last_log_time is None or (now - last_log_time).nanoseconds / 1e9 >= 1.0:
-            self._docking_state["last_manual_cmd_log_time"] = now
+            docking_state["last_manual_cmd_log_time"] = now
             if current_pose is None:
                 self.get_logger().info(
                     "Manual cmd for %s: phase=%s cmd=(linear=%.3f, angular=%.3f) target_heading=%s blocker=(%.3f, %.3f) current_pose=unavailable"
@@ -5305,9 +7514,9 @@ class CapstoneTaskPlanner(Node):
                     ),
                 )
 
-        last_diag_time = self._docking_state.get("last_motion_diag_time")
-        last_diag_pose = self._docking_state.get("last_motion_diag_pose")
-        last_diag_cmd = self._docking_state.get("last_motion_diag_cmd")
+        last_diag_time = docking_state.get("last_motion_diag_time")
+        last_diag_pose = docking_state.get("last_motion_diag_pose")
+        last_diag_cmd = docking_state.get("last_motion_diag_cmd")
         if (
             current_pose is not None
             and last_diag_time is not None
@@ -5350,9 +7559,9 @@ class CapstoneTaskPlanner(Node):
                 )
 
         if current_pose is not None:
-            self._docking_state["last_motion_diag_pose"] = current_pose
-        self._docking_state["last_motion_diag_time"] = now
-        self._docking_state["last_motion_diag_cmd"] = (linear_x, angular_z)
+            docking_state["last_motion_diag_pose"] = current_pose
+        docking_state["last_motion_diag_time"] = now
+        docking_state["last_motion_diag_cmd"] = (linear_x, angular_z)
 
     def _approach_amr2_wait_gate_manually(
         self,

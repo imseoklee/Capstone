@@ -1,4 +1,4 @@
-# 4445 prims with CollisionAPI
+# 4394 prims with CollisionAPI
 # --- counts by /Root/<asset> prefix (pick prefixes to disable) ---
    461  /Root/Shelf_0
    461  /Root/Shelf_01
@@ -33,24 +33,6 @@
     27  /Root/RackSmall_A1_03
     27  /Root/RackSmall_A1_04
     27  /Root/RackSmall_A1_05
-     2  /Root/SM_LampCeilingA_23
-     2  /Root/SM_LampCeilingA_24
-     2  /Root/SM_LampCeilingA_35
-     2  /Root/SM_LampCeilingA_36
-     2  /Root/SM_LampCeilingA_37
-     2  /Root/SM_LampCeilingA_38
-     2  /Root/SM_LampCeilingA_43
-     2  /Root/SM_LampCeilingA_44
-     2  /Root/SM_PillarPartA_9M10_1473
-     2  /Root/SM_PillarPartA_9M11_1481
-     2  /Root/SM_PillarPartA_9M12_1482
-     2  /Root/SM_PillarPartA_9M3_1445
-     2  /Root/SM_PillarPartA_9M4_1446
-     2  /Root/SM_PillarPartA_9M5_1454
-     2  /Root/SM_PillarPartA_9M6_1455
-     2  /Root/SM_PillarPartA_9M7_1463
-     2  /Root/SM_PillarPartA_9M8_1464
-     2  /Root/SM_PillarPartA_9M9_1472
      2  /Root/SM_WallA_3M43
      2  /Root/SM_WallA_3M44
      2  /Root/SM_WallA_6M10
@@ -69,22 +51,13 @@
      2  /Root/SM_WallA_InnerCorner9_88
      2  /Root/SM_WallA_6M12
      2  /Root/SM_WallA_3M43_01
-     2  /Root/SM_LampCeilingA_33
      2  /iw_hub_ROS/chassis
      2  /iw_hub_ROS_01/chassis
      1  /Root/GroundPlane
      1  /Root/SM_BeamA_9M25
-     1  /Root/SM_BeamA_9M26
      1  /Root/SM_BeamA_9M27
-     1  /Root/SM_BeamA_9M29
-     1  /Root/SM_BeamA_9M30
-     1  /Root/SM_BeamA_9M31
      1  /Root/SM_BeamA_9M33
-     1  /Root/SM_BeamA_9M34
      1  /Root/SM_BeamA_9M35
-     1  /Root/SM_BeamA_9M37
-     1  /Root/SM_BeamA_9M38
-     1  /Root/SM_BeamA_9M39
      1  /Root/SM_BracketBeam_6m10
      1  /Root/SM_BracketBeam_6m11
      1  /Root/SM_BracketBeam_6m12
@@ -117,7 +90,6 @@
      1  /Root/SM_BracketSlot9
      1  /Root/SM_FuseBox_24
      1  /Root/SM_FuseBox_25
-     1  /Root/SM_PillarA_9M4
      1  /Root/SM_SignA_27
      1  /Root/SM_SignB_23
      1  /Root/SM_SignB_3
@@ -208,10 +180,6 @@
      1  /Root/SM_WallA_InnerCorner15
      1  /Root/SM_WallA_3M13_01
      1  /Root/SM_WallA_3M14_01
-     1  /Root/SM_PillarA_9M4_01
-     1  /Root/SM_PillarA_9M4_02
-     1  /Root/SM_PillarA_9M4_03
-     1  /Root/SM_PillarA_9M4_04
      1  /Root/Cardbox_B3
      1  /Root/Cardbox_A1
      1  /Root/Cardbox_A2
@@ -3067,17 +3035,9 @@
 /Root/RackSmall_A1_05/Cardbox_D3/Cardbox_D3_03
 /Root/RackSmall_A1_05/RackSmallEmpty_A1
 /Root/SM_BeamA_9M25/SM_BeamA_9M
-/Root/SM_BeamA_9M26/SM_BeamA_9M
 /Root/SM_BeamA_9M27/SM_BeamA_9M
-/Root/SM_BeamA_9M29/SM_BeamA_9M
-/Root/SM_BeamA_9M30/SM_BeamA_9M
-/Root/SM_BeamA_9M31/SM_BeamA_9M
 /Root/SM_BeamA_9M33/SM_BeamA_9M
-/Root/SM_BeamA_9M34/SM_BeamA_9M
 /Root/SM_BeamA_9M35/SM_BeamA_9M
-/Root/SM_BeamA_9M37/SM_BeamA_9M
-/Root/SM_BeamA_9M38/SM_BeamA_9M
-/Root/SM_BeamA_9M39/SM_BeamA_9M
 /Root/SM_BracketBeam_6m10/SM_BracketBeam_3m
 /Root/SM_BracketBeam_6m11/SM_BracketBeam_3m
 /Root/SM_BracketBeam_6m12/SM_BracketBeam
@@ -3110,49 +3070,6 @@
 /Root/SM_BracketSlot9/SM_BracketSlot
 /Root/SM_FuseBox_24/SM_FuseBox_01
 /Root/SM_FuseBox_25/SM_FuseBox_04
-/Root/SM_LampCeilingA_23/SM_LampCeilingA_04/Section0
-/Root/SM_LampCeilingA_23/SM_LampCeilingA_04/Section1
-/Root/SM_LampCeilingA_24/SM_LampCeilingA_04/Section0
-/Root/SM_LampCeilingA_24/SM_LampCeilingA_04/Section1
-/Root/SM_LampCeilingA_33/SM_LampCeilingA_04/Section0
-/Root/SM_LampCeilingA_33/SM_LampCeilingA_04/Section1
-/Root/SM_LampCeilingA_35/SM_LampCeilingA_04/Section0
-/Root/SM_LampCeilingA_35/SM_LampCeilingA_04/Section1
-/Root/SM_LampCeilingA_36/SM_LampCeilingA_04/Section0
-/Root/SM_LampCeilingA_36/SM_LampCeilingA_04/Section1
-/Root/SM_LampCeilingA_37/SM_LampCeilingA_04/Section0
-/Root/SM_LampCeilingA_37/SM_LampCeilingA_04/Section1
-/Root/SM_LampCeilingA_38/SM_LampCeilingA_04/Section0
-/Root/SM_LampCeilingA_38/SM_LampCeilingA_04/Section1
-/Root/SM_LampCeilingA_43/SM_LampCeilingA_04/Section0
-/Root/SM_LampCeilingA_43/SM_LampCeilingA_04/Section1
-/Root/SM_LampCeilingA_44/SM_LampCeilingA_04/Section0
-/Root/SM_LampCeilingA_44/SM_LampCeilingA_04/Section1
-/Root/SM_PillarA_9M4/SM_PillarA_9M
-/Root/SM_PillarA_9M4_01/SM_PillarA_9M
-/Root/SM_PillarA_9M4_02/SM_PillarA_9M
-/Root/SM_PillarA_9M4_03/SM_PillarA_9M
-/Root/SM_PillarA_9M4_04/SM_PillarA_9M
-/Root/SM_PillarPartA_9M10_1473/SM_PillarPartA_9M/Section0
-/Root/SM_PillarPartA_9M10_1473/SM_PillarPartA_9M/Section1
-/Root/SM_PillarPartA_9M11_1481/SM_PillarPartA_9M/Section0
-/Root/SM_PillarPartA_9M11_1481/SM_PillarPartA_9M/Section1
-/Root/SM_PillarPartA_9M12_1482/SM_PillarPartA_9M/Section0
-/Root/SM_PillarPartA_9M12_1482/SM_PillarPartA_9M/Section1
-/Root/SM_PillarPartA_9M3_1445/SM_PillarPartA_9M/Section0
-/Root/SM_PillarPartA_9M3_1445/SM_PillarPartA_9M/Section1
-/Root/SM_PillarPartA_9M4_1446/SM_PillarPartA_9M/Section0
-/Root/SM_PillarPartA_9M4_1446/SM_PillarPartA_9M/Section1
-/Root/SM_PillarPartA_9M5_1454/SM_PillarPartA_9M/Section0
-/Root/SM_PillarPartA_9M5_1454/SM_PillarPartA_9M/Section1
-/Root/SM_PillarPartA_9M6_1455/SM_PillarPartA_9M/Section0
-/Root/SM_PillarPartA_9M6_1455/SM_PillarPartA_9M/Section1
-/Root/SM_PillarPartA_9M7_1463/SM_PillarPartA_9M/Section0
-/Root/SM_PillarPartA_9M7_1463/SM_PillarPartA_9M/Section1
-/Root/SM_PillarPartA_9M8_1464/SM_PillarPartA_9M/Section0
-/Root/SM_PillarPartA_9M8_1464/SM_PillarPartA_9M/Section1
-/Root/SM_PillarPartA_9M9_1472/SM_PillarPartA_9M/Section0
-/Root/SM_PillarPartA_9M9_1472/SM_PillarPartA_9M/Section1
 /Root/SM_SignA_27/SM_SignA_02
 /Root/SM_SignB_23/SM_SignB_11
 /Root/SM_SignB_3/SM_SignB_02

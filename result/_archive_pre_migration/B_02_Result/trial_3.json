@@ -1,0 +1,172 @@
+{
+  "status": "completed",
+  "kpi_basis": "work_completion_excl_return",
+  "updated_ros_time_sec": 452.4,
+  "mission_start_time": 326.0,
+  "work_end_time": 430.2,
+  "mission_end_time": 452.4,
+  "total_processing_time_sec": 104.2,
+  "mean_order_processing_time_sec": 104.2,
+  "total_with_return_sec": 126.4,
+  "return_time_sec": 22.2,
+  "amr1": {
+    "namespace": "iw_hub_ros",
+    "role": "blocker_remover",
+    "idle_entry_condition": "last order LOWERING (blocker re-placed) complete",
+    "idle_start_time": 430.2,
+    "active_total_sec": 104.2,
+    "nav2_total_sec": 25.467,
+    "category_totals_sec": {
+      "이동": 15.35,
+      "대기": 0.0,
+      "재배치": 54.5,
+      "재배치 중 대기": 34.35,
+      "PackingStation 이동": 0.0,
+      "복귀": 22.2
+    },
+    "distance_total_m": 40.488
+  },
+  "amr2": {
+    "namespace": "iw_hub_ros_01",
+    "role": "target_retriever",
+    "idle_entry_condition": "last order target dropped at PackingStation",
+    "idle_start_time": 420.05,
+    "active_total_sec": 94.05,
+    "nav2_total_sec": 54.483,
+    "category_totals_sec": {
+      "이동": 18.2,
+      "대기": 18.967,
+      "재배치": 30.25,
+      "재배치 중 대기": 0.0,
+      "PackingStation 이동": 28.0,
+      "복귀": 24.3
+    },
+    "distance_total_m": 51.601
+  },
+  "orders": [
+    {
+      "target_name": "PalletBin_B_02",
+      "blocker_name": "PalletBin_B_01",
+      "amr1": {
+        "nav_to_predock_start": 326.0,
+        "nav_to_predock_end": 341.35,
+        "digging_start": 341.35,
+        "lift_up_complete": 355.2,
+        "stay_zone_arrival": 362.65,
+        "move_to_relocation_start": 397.0,
+        "relocation_dock_complete": 422.65,
+        "relocation_placed": 430.2,
+        "returning_start": 430.2,
+        "role_finished": 452.4
+      },
+      "amr2": {
+        "delay_start": 324.633,
+        "delay_end": 329.0,
+        "approaching_gate_start": 337.2,
+        "wait_at_gate_start": 347.2,
+        "resume_to_predock_start": 361.8,
+        "first_pre_dock_arrival": 361.8,
+        "digging_start": 361.8,
+        "lift_up_complete": 388.0,
+        "transport_back_complete": 392.05,
+        "packing_align_complete": 395.35,
+        "nav_to_packing_start": 395.35,
+        "packing_arrival": 420.05,
+        "packing_delete_done": 416.45,
+        "role_finished": 444.35
+      },
+      "amr1_phase_durations_sec": [
+        [
+          "이동",
+          15.350000800000032
+        ],
+        [
+          "재배치",
+          13.850000722999994
+        ],
+        [
+          "재배치",
+          7.450000387999978
+        ],
+        [
+          "재배치 중 대기",
+          34.350001792
+        ],
+        [
+          "재배치",
+          25.650001336999992
+        ],
+        [
+          "재배치",
+          7.550000393999994
+        ],
+        [
+          "재배치",
+          0.0
+        ],
+        [
+          "복귀",
+          22.20000115800002
+        ]
+      ],
+      "amr2_phase_durations_sec": [
+        [
+          "대기",
+          4.366666893999991
+        ],
+        [
+          "이동",
+          8.20000042800001
+        ],
+        [
+          "이동",
+          10.000000521000004
+        ],
+        [
+          "대기",
+          14.60000076199998
+        ],
+        [
+          "재배치",
+          26.200001366000038
+        ],
+        [
+          "재배치",
+          4.050000211999986
+        ],
+        [
+          "PackingStation 이동",
+          3.3000001720000114
+        ],
+        [
+          "PackingStation 이동",
+          21.100001099999986
+        ],
+        [
+          "PackingStation 이동",
+          3.6000001879999672
+        ],
+        [
+          "복귀",
+          24.300001267000027
+        ]
+      ],
+      "amr1_category_totals_sec": {
+        "이동": 15.35,
+        "대기": 0.0,
+        "재배치": 54.5,
+        "재배치 중 대기": 34.35,
+        "PackingStation 이동": 0.0,
+        "복귀": 22.2
+      },
+      "amr2_category_totals_sec": {
+        "이동": 18.2,
+        "대기": 18.967,
+        "재배치": 30.25,
+        "재배치 중 대기": 0.0,
+        "PackingStation 이동": 28.0,
+        "복귀": 24.3
+      }
+    }
+  ]
+}

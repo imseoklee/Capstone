@@ -20,6 +20,8 @@ amr_navigation/config/lift_cmd.json
 amr_navigation/config/lift_state.json
 amr_navigation/config/target_visual.json
 amr_navigation/config/pallet_delete.json
+amr_navigation/config/reset_cmd.json
+amr_navigation/config/reset_state.json
 
 # Editor / OS noise
 .vscode/

@@ -23,10 +23,41 @@
     # prim_structure_file / robot_structure_file: injected at launch from $CAPSTONE_ROOT
     pre_dock_distance: 2.5
     pre_dock_position_handoff_tolerance: 0.1
-    amr2_pre_dock_position_handoff_tolerance: 0.20
+    # 0.20 → 1.30. DWB 는 마지막 ~1.3 m 에서 전진속도 0 을 골라 서 버린다
+    # (실측: 1.15 m 지점 86 s 정지, cmd_vel_nav.linear.x=0.0 인데 전역경로·goal 정상).
+    # min_vel_x>0 이면 반대로 정지·제자리회전을 못 해 목표 근처를 맴돈다(536° 배회).
+    # 같은 손잡이의 양 끝이라 어느 값으로도 둘 다 못 피한다 → DWB 를 그 구간에서 뺀다.
+    # 인수 후에는 pre_dock_fine_approach 가 담당한다(실측 잔차 0.028 m / 도킹 0.008 m).
+    amr2_pre_dock_position_handoff_tolerance: 1.30
+    # pre_dock 미세접근: Nav2 는 xy_goal_tolerance(0.25 m) 안이면 goal 성공으로 끝내므로
+    # 최대 0.25 m 어긋난 자리에서 수동 도킹이 시작돼 dock cross-track 오차로 이어진다.
+    # Nav2 도착 후 플래너가 정확한 pre_dock 좌표까지 직접 기어간 뒤 pre_turn_forward 진입.
+    pre_dock_fine_approach_enabled: true
+    pre_dock_fine_approach_tolerance: 0.03        # 잔여거리가 이 값 이하면 완료
+    # 0.12 → 0.25. 담당 구간이 0.2 m → 1.3 m 로 늘었다. 0.12 면 11 s 가 걸려
+    # 타임아웃에 먼저 걸린다. 목표 근처에서는 min(속도, 남은거리) 로 저절로 감속한다.
+    # 0.25 → 0.60. **임시값이다.** 수동 구간은 명령의 29% 밖에 못 내고 있어
+    # (명령 0.25 → 실제 0.063 m/s; 같은 로봇이 Nav2 구간에서는 85%),
+    # 1.3 m 구간에 19~22 s 가 걸려 타임아웃에 근접했다. 원인(발행 희석 vs
+    # 계단 명령 추종 실패)이 규명되면 **반드시 0.25 부근으로 되돌릴 것** —
+    # 그때는 실제 속도가 0.6 m/s 로 튄다. 목표 근처에서는 min(속도, 남은거리)로
+    # 자연 감속하므로 정밀도에는 영향이 없다.
+    pre_dock_fine_approach_speed: 0.60            # 미세접근 최대 선속도 (m/s)
+    pre_dock_fine_approach_align_tolerance: 0.12  # 이 각도 초과면 제자리 회전만, 이하면 직진
+    pre_dock_fine_approach_heading_gain: 1.2
+    pre_dock_fine_approach_max_angular_speed: 0.5
+    # 12.0 → 25.0. 1.3 m 주행(~6 s) + 초기 제자리 정렬 여유. 도달 전에 강제 도킹되면
+    # 그 오차가 dock 단계 cross-track 으로 그대로 넘어가므로 넉넉히 준다.
+    pre_dock_fine_approach_timeout_sec: 25.0      # 안전장치: 초과 시 현재 위치에서 도킹 진행
     axis_tolerance: 0.1
     dock_distance: 1.7
-    dock_speed: 1.2
+    # ★ 2026-08-03: 1.2 → 0.8 (One_AMR 값). 팔레트 접근 중 바퀴가 팔레트에 닿는 문제.
+    # 보정 알고리즘(_dock_forward_step 의 cross_track / 축추종 / 주행중 heading 보정)은
+    # 두 프로젝트가 동일한데, v4_2 만 접근 속도가 1.5배였다. 같은 각속도 상한에서
+    # 속도가 1.5배면 선회반경도 1.5배라 횡오차를 잡는 데 1.5배 거리가 필요하다.
+    # 게다가 v4_2 는 목표 근처 보정 권한이 오히려 더 작았다(아래 dock_near_* 참고).
+    # 실측(E_01): cross 오차가 +0.077 → +0.014 → -0.062 로 부호를 바꾸며 잡히지 않았다.
+    dock_speed: 0.8
     dock_ramp_duration_sec: 2.5
     dock_heading_gain: 2.2
     dock_heading_stop_tolerance: 0.12
@@ -91,9 +122,26 @@
     dock_axis_follow_heading_limit: 0.06981317007977318
     dock_axis_follow_heading_gain: 0.45
     dock_axis_follow_max_angular_speed: 0.22
+    # ★ 2026-08-03 도킹 진입 자세 재확인/재조정.
+    # pre_turn_forward 는 5° 허용치(pre_turn_heading_stop_tolerance)에서 회전을 끝내는데,
+    # 최대 각속도 1.1 rad/s 의 관성 코스트가 w^2/(2*acc_lim_theta)=1.1^2/6.4 = 10.8° 라
+    # 정지하고 나면 목표를 크게 지나쳐 있다. 실측(E_01): 회전 완료 0.9° → 정지 후 6.6°.
+    # 그 자세로 2.5 m 를 진입하면 횡방향 29 cm 벗어나 팔레트 바퀴에 부딪혔다.
+    # start_settle 은 "멈췄는가"만 보고 "맞게 멈췄는가"는 보지 않아 그대로 통과시켰다.
+    # → 정지 확인 후 축 기준 자세를 재측정해 이 값을 넘으면 재조정한다.
+    # 재조정은 lift_align 과 같은 미세 회전 속도(lift_align_rotation_speed 0.0582 rad/s)로
+    # 돌므로 코스트가 0.03° 라 이 허용치 안에 자연히 들어온다(1.1 rad/s 로는 불가능).
+    # 1.5° 는 2.5 m 진입 시 횡방향 6.5 cm — B 라인이 실제로 성공한 2.0°(8.7 cm)보다 좁다.
+    dock_entry_align_tolerance: 0.0261799388      # 1.5°
+    # 무한 반복 방지. 초과하면 경고를 남기고 현재 자세로 도킹을 진행한다(영구 정지 방지).
+    dock_entry_align_max_retries: 3
     dock_near_heading_gain: 0.55
-    dock_near_max_angular_speed: 0.22
-    dock_near_cross_track_heading_limit: 0.15
+    # ★ 2026-08-03: 목표 근처 보정 권한을 One_AMR 값으로 넓힌다(0.22 → 0.26, 0.15 → 0.18).
+    # v4_2 는 접근 속도가 1.5배(dock_speed 1.2)면서 이 두 상한은 오히려 더 좁아,
+    # 빠르게 달리는데 잡을 권한은 더 작은 상태였다. dock_speed 를 0.8 로 되돌리는 것과
+    # 함께 적용해야 목표 근처에서 횡오차가 수렴한다.
+    dock_near_max_angular_speed: 0.26
+    dock_near_cross_track_heading_limit: 0.18
     dock_min_linear_ratio: 0.4
     dock_creep_distance: 0.7
     dock_creep_speed: 0.15
@@ -101,6 +149,9 @@
     dock_heading_correction_tolerance: 0.12
     dock_cross_track_gain: 1.0
     dock_cross_track_heading_gain: 3.0
+    # 횡보정 예측(lead) 시간[s]. 현재 전진속도·정렬오차로 lookahead 후 cross 를 추정 →
+    # 이미 정렬선으로 수렴 중이면 보정을 미리 줄여 진동(hunting) 없이 수렴. 0 = 기존 순수 P.
+    dock_cross_track_lookahead_sec: 0.4
     dock_cross_track_tolerance: 0.05
     dock_cross_track_stop_tolerance: 0.02
     dock_line_acquire_distance: 0.3
@@ -110,28 +161,74 @@
     dock_entry_offset: 0.2
     blocker_reach_tolerance: 0.10
     pre_lift_stop_duration_sec: 1.0
-    lift_align_tolerance: 0.0436332313
-    lift_align_completion_tolerance: 0.0698131701
+    # ★★ 2026-07-30 사용자 결정: lift 전 정렬 기준을 One_AMR 과 통일. 이 블록 전체가 대상.
+    lift_align_tolerance: 0.0436332313              # 2.5° — brake 시작점(통과 조건 아님)
+    # 완료 게이트: 이 값 이내로 정렬되면 settle 로 넘어간다. "리프트 시 yaw 오차 1° 이하" 를
+    # 만족시키려면 lift_align 이 settle 게이트(1°)보다 촘촘히 끝나야 핑퐁이 없다 → 0.0140(≈0.8°).
+    # (AMCL 노이즈용 0.2° 마진: lift_align 종료 0.8° < settle 허용 1.0°.)  이전 v4_2 값 0.0349(2.0°).
+    lift_align_completion_tolerance: 0.0139626340
+    # settle 단계 절대 yaw 재검증 허용치(≈1.0°). 반드시 completion_tolerance(0.8°) 보다 커야
+    # lift_align 이 재보정할 밴드(0.8°~1.0°)가 생겨 phase 간 데드락(핑퐁)을 막는다.
+    # settle 창 내내 target 대비 이 값 이내를 유지해야 리프트한다.
+    lift_align_settle_yaw_tolerance: 0.0174532925
+    # 포크 양방향 삽입 허용 시 target_heading 을 현재 yaw 에 가까운 축으로 스냅.
+    # docking_state 의 allow_lift_flip 플래그가 함께 켜져야 동작하는데, v4_2 에는 그 플래그를
+    # 켜는 지점이 없다(One_AMR 의 재픽업 흐름 전용) → 현재는 무효. 기존 동작 그대로.
+    lift_align_allow_flip: true
     lift_align_deadband: 0.03
     lift_align_heading_gain: 2.4
     lift_align_heading_gain_max: 4.2
     lift_align_heading_gain_ramp_error: 0.18
-    lift_align_max_angular_speed: 0.4              # (참고) cruise 캡이 우선 적용됨 → 아래 lift_align_cruise_angular_speed 로 실제 상한 결정
-    lift_align_loaded_max_angular_speed: 0.5       # (참고) cruise 캡이 우선 적용됨
-    lift_align_min_angular_speed: 0.15             # was 0.9 (brake가 자연 감속하도록 낮춤)
-    lift_align_loaded_min_angular_speed: 0.20      # was 0.4
-    # lift 올리기/내리기 직전 회전 정렬 cruise 속도. stiction 돌파(초기 breakaway) 이후의
-    # 실제 정렬 회전 속도를 이 값으로 캡한다. 6초에 20도(=0.349 rad) → 0.0582 rad/s.
-    # unloaded(lift_up 직전)/loaded(lift_down 직전) lift_align 양쪽에 동일 적용.
+    # 아래 4개는 lift_align 이 상수속도 구동으로 바뀌어 더 이상 lift_align 에 쓰이지 않는다
+    # (One_AMR 과 동일하게 값만 맞춰 보존). 이전 v4_2 값: 0.4 / 0.5 / 0.15 / 0.20.
+    lift_align_max_angular_speed: 0.30             # unloaded (lift_up 직전)
+    lift_align_loaded_max_angular_speed: 0.35      # loaded (lift_down 직전)
+    lift_align_min_angular_speed: 0.10             # unloaded floor
+    lift_align_loaded_min_angular_speed: 0.12      # loaded floor
+    # lift 올리기/내리기 직전 회전 정렬을 이 '일정' 각속도로 구동한다(돌파 부스트/브레이크/
+    # floor 우회). 6초에 20도(=0.349 rad) → 0.0582 rad/s. unloaded/loaded 동일.
+    # 2026-07-31: 6초에 20° (0.0582) → **4초에 20°** (0.0873). 1.5배.
+    # 사유: 0.0582 rad/s 로는 정지마찰을 못 이겨 로봇이 물리적으로 멈춘 사례가
+    # 반복 관측됐다(One_AMR 실측: 타겟 재픽업 직전 lift_align 에서 남은 오차
+    # 1.8°, 명령 angular=0.058 을 210초간 발행했으나 current_yaw 가 소수점
+    # 넷째 자리까지 불변, AMCL pose 발행 0건 = 완전 정지. 6회 중 4회 실패).
+    lift_align_rotation_speed: 0.0873
+    # ★ 2026-08-07: 정지마찰 정체 탈출(_apply_lift_align_stall_boost). One_AMR 과 동일 패치.
+    # 위 상수(0.0873 = 5.00°/s)가 Isaac 차동구동의 정지마찰 돌파 임계 근처라, 남은
+    # 오차가 1~2° 뿐인데도 로봇이 물리적으로 한 발짝도 못 도는 사례가 반복됐다.
+    # 실측 2026-08-07 One_AMR 4주문 2회차: 남은 오차 1.83°(완료까지 1.03°),
+    # angular=0.087 을 206초 발행했는데 current_yaw 가 소수 셋째 자리까지 불변.
+    # v4_2 도 lift_align 구동 블록이 One_AMR 과 동일하므로 같은 결함을 공유한다.
+    #
+    # 상수를 더 올리는 건 답이 아니다 — 또 임계 근처면 재발하고, 완료 임계가 0.8°로
+    # 촘촘해 overshoot 가 난다(2026-07-31 에 0.0582 → 0.0873 으로 1.5배 올렸으나 재발).
+    # 그래서 **안 도는 게 관측될 때만** 올리고, yaw 가 다시 움직이면 즉시 기본 속도로
+    # 되돌린다. 정지마찰만 깨고 정밀도는 그대로 유지된다.
+    #
+    # detect_sec 마다 scale 배씩 상승(0.0873 → 0.131 → 0.196 → ... → ceiling 1.2).
+    # 상한은 in_place_breakaway_lift_align_static_max_angular_speed(1.2).
+    # 0 이하로 두면 기능이 꺼지고 예전 상수속도 그대로 동작한다.
+    lift_align_stall_detect_sec: 1.0
+    # yaw 변화가 이 값 미만이면 '안 돌고 있다'로 본다. 0.0035 rad = 0.2°.
+    # AMCL update_min_a 가 0.5°(0.0087)이고 기본 속도가 5°/s 라 정상 회전 중에는
+    # 0.1초마다 pose 가 갱신된다 → 0.2° 문턱을 매번 넘으므로 오탐하지 않는다.
+    # 반대로 로봇이 완전히 멈추면 AMCL 이 발행을 멈춰 yaw 가 굳으므로 확실히 잡힌다.
+    lift_align_stall_yaw_epsilon: 0.0035
+    lift_align_stall_boost_scale: 1.5
+    # (구) cruise 캡 경로용. lift_align 은 더 이상 이 경로를 타지 않으나 다른 phase 를 위해 보존.
     lift_align_cruise_angular_speed: 0.0582
     # lift_align 전용 boost ceiling (다른 phase는 in_place_breakaway_static_max=2.0 유지).
     in_place_breakaway_lift_align_static_max_angular_speed: 1.2
     # lift_align 전용 breakaway 속도 상승 ramp (다른 phase는 in_place_breakaway_ramp_sec=1.0).
-    # 더 길게 둘수록 정적마찰을 깰 때 속도가 완만히 올라 회전이 부드럽고 오버슈팅이 준다.
-    in_place_breakaway_lift_align_ramp_sec: 3.0
+    # 3.0 → 6.0 (One_AMR 값). 더 길수록 정적마찰을 깰 때 속도가 완만히 올라 오버슈팅이 준다.
+    in_place_breakaway_lift_align_ramp_sec: 6.0
     lift_settle_sec: 0.5
     lift_precheck_position_tolerance: 0.01
     lift_precheck_yaw_tolerance: 0.02
+    # 리프트 조건: yaw 가 이 시간 동안 연속으로 변하지 않아야 한다(위치는 보지 않는다).
+    lift_stillness_confirm_sec: 2.0
+    # 직전 틱 대비 yaw 변화량 상한 (yaw-rate ≈ 0 프록시).
+    lift_stillness_yaw_rate_tolerance: 0.005
     reverse_arrive_tolerance: 0.08
     reverse_speed: 1.2
     reverse_ramp_duration_sec: 1.0
@@ -151,9 +248,84 @@
     amr2_packing_nav_min_travel_for_amr1_replace: 0.5
     amr1_replace_safety_stop_distance: 1.3
     amr1_replace_safety_resume_distance: 1.7
-    amr2_start_delay_sec: 20.0
+    # 귀환 Nav2 goal 이 ABORT 돼도 이 거리 안이면 도착으로 인정한다.
+    # 실측: AMR2 가 집 앞 0.322 m 에서 abort → 예전엔 MOVING_HOME 에 영원히 머물러
+    # 미션이 completed 가 안 됐고 반복 실험이 다음 회차로 못 넘어갔다.
+    home_arrival_slack_distance: 1.0
+    # AMCL 발산 가드 타임아웃. 이 값은 "마지막 유효 pose 이후 경과시간"이며,
+    # AMCL 은 update_min_d(0.02 m)/update_min_a 미달이면 발행하지 않으므로
+    # **정지 중인 로봇은 발행이 멈추는 것이 정상**이다. AMR1 은 stay_zone 에서
+    # AMR2 의 dig→lift→reverse 가 끝날 때까지 서 있어야 하고, 실측(B_02 주문)에서
+    # 그 대기가 31초였다(t=55.15 WAIT 진입 → t=86 재개). 기본값 30초로는 정상 대기가
+    # 발산으로 오판돼 회차가 통째로 실패한다(실측: 5회차 전부 diverged).
+    amcl_pose_guard_timeout_sec: 300.0
+    # 상호 근접 가드: 수동 도킹 구간은 플래너가 cmd_vel 을 직접 내보내 Nav2·costmap 을
+    # 우회하므로 peer costmap 이 상대를 보고 있어도 소용이 없다. footprint 직사각형 간
+    # 최단거리로 판정하고 "가까워지는 방향"의 명령만 막는다(멀어지는 명령까지 막으면
+    # 양쪽이 동시에 멈춰 데드락).
+    # 임계값 근거: 실측 로그에서 정상 주행 시 최소 clearance 는 0.526 m 였고,
+    # 0.35 m 였다면 정상 구간 오발동 0건이었다(충돌 구간만 걸림).
+    #
+    # ★ 2026-08-10: 0.35 m 는 **저속 구간에서만** 유효한 값이다. stay_reverse 는
+    # reverse_speed(1.2 m/s)로 달리는데, 실측 제동거리가 0.72 m 였다(sim 14270.15 에
+    # clearance 0.217 m 로 가드 발동 → 명령 0 이후에도 관성으로 0.72 m 전진 → 0.18 m
+    # 관통 → 362 초 데드락 → 회차 실패). 그렇다고 상수를 0.9 m 로 올리면 정상 최소
+    # clearance 0.526 m 를 넘어서 도킹 구간마다 오발동한다.
+    # → 상수 대신 **속도 연동**으로 간다:
+    #      정지임계 = max(peer_guard_stop_clearance, |v|*brake_time + brake_margin)
+    #   저속(0.1 m/s): max(0.35, 0.23) = 0.35  → 기존과 동일, 오발동 없음
+    #   고속(1.2 m/s): max(0.35, 1.11) = 1.11  → 제동거리를 덮는다
+    peer_guard_enabled: true
+    peer_guard_stop_clearance: 0.35        # footprint 간 최단거리 하한 (m)
+    peer_guard_resume_clearance: 0.50      # 히스테리시스 해제 거리(하한)
+    # 접근/이탈 **방향** 판정용 적분 시간. 정지거리와 달리 이건 속도 연동하지 않는다 —
+    # 길게 잡으면 제자리 회전 중 예측 yaw 가 크게 돌아 방향 판정이 뒤집힌다.
+    peer_guard_predict_horizon_sec: 0.3
+    # 제동 모델. brake_time 은 실측(1.11 m/s → 0.72 m 정지)에서 역산한 등가 감속 시간.
+    peer_guard_brake_time_sec: 0.80
+    peer_guard_brake_margin: 0.15
+    peer_guard_max_angular_speed: 0.4      # 가드 발동 중 회전 상한
+    peer_guard_pose_timeout_sec: 2.0       # 이보다 오래된 상대 pose 는 신뢰도 저하로 간주
+    # nav2 footprint 및 peer_obstacle_publisher 와 동일한 값이어야 한다.
+    robot_footprint_x_min: -1.25
+    robot_footprint_x_max: 0.40
+    robot_footprint_y_min: -0.40
+    robot_footprint_y_max: 0.40
+    # AMR1 출발 후 AMR2 가 pre_dock 을 향해 출발하기까지의 지연. 실제 충돌 회피는
+    # amr2_wait_trigger_distance(3.0 m) 웨이트 게이트가 담당하므로 이 값은 초기 간격 확보용.
+    amr2_start_delay_sec: 3.0
     amr2_wait_distance_before_pre_dock: 2.0
     amr2_wait_trigger_distance: 3.0
+    # MAIN 의 2단 대기. SUPPORT 가 아직 pre_dock 에 도착하지 않았으면 여기(8 m)서 멈춰
+    # SUPPORT 의 진입 경로를 비워준다. SUPPORT 가 도착하면 Nav2 를 다시 발행해
+    # amr2_wait_trigger_distance(3 m) 게이트까지 전진한 뒤 대기한다.
+    # 3 m 지점은 SUPPORT 의 유일한 진입 통로 위라, 도착 전에 가서 서면 들이받힌다
+    # (실측: 84초간 최대 0.58 m 관통).
+    amr2_far_hold_distance: 8.0
+    # ★ 2026-08-10: MAIN 의 대기 지점을 **점 하나로 고정**한다.
+    #
+    # 기존에는 "pre_dock 에서 3 m" 라는 **원(circle)** 이었다. 원 위 어디든 설 수 있어
+    # Nav2 경로에 따라 대기 위치가 달라졌고, 그게 SUPPORT 의 stay_zone 과 겹치면 충돌한다.
+    # 실측(6주문 20회): L 라인에서 9회는 pre_dock 남쪽(y≈7.1)에 섰는데, 회차 20 만
+    # 북쪽(y≈13.1)에 섰다. stay_zone 은 항상 북쪽(y=12.19)이라 그대로 들이받았다.
+    #
+    # 대기 지점 = pre_dock + (접근축에 수직) × amr2_wait_side × amr2_wait_trigger_distance
+    #   approach_axis="x" (blocker/target 이 y 를 공유) → 수직축은 y, -1 이면 남쪽
+    #   approach_axis="y" (x 를 공유)                  → 수직축은 x, -1 이면 -x 쪽
+    # -1 은 실측에서 6개 라인(E/K/B/F/H/L) 전부가 사실상 사용하던 쪽이라 기존 동작과 같다.
+    # stay_zone 은 항상 이 반대편(+1)으로 잡히므로 두 지점은 4 m 떨어져 절대 겹치지 않는다.
+    amr2_wait_side: -1
+    # 고정 대기 지점 도달 판정 반경. Nav2 xy_goal_tolerance(0.25)보다 촘촘해야 하므로
+    # 마지막 구간은 기존과 동일하게 수동 creep 으로 붙인다.
+    amr2_wait_arrival_tolerance: 0.20
+
+    # packing_align: MAIN 이 타겟을 들고 pre_dock 까지 후진해 나온 뒤, Nav2 로 넘기기 전에
+    # PackingStation 방향으로 제자리 회전하는 단계. 후진 직후 MAIN 은 팔레트 열을 향하고
+    # 있어, 그 자세로 Nav2 목표를 받으면 첫 구간을 주행하며 방향을 트느라 pre_dock 주변을
+    # 크게 돈다. 팔레트를 실은 상태라 회전 프로파일은 carrying_load 쪽이 자동 적용된다.
+    packing_heading_align_stop_tolerance: 0.1047197551   # 6.0 deg
+    # 회전이 수렴하지 못해도 미션이 멈추지 않도록 이 시간이 지나면 그대로 Nav2 에 인계한다.
+    packing_heading_align_timeout_sec: 40.0
     amr2_wait_precancel_margin: 0.5
     amr2_wait_manual_approach_speed: 0.08
     amr2_wait_manual_approach_heading_gain: 1.2
@@ -166,9 +338,18 @@
     # relocation 이라 배달지 충돌 없음). One_AMR USD 이식으로 프림 이름이 _01 로 바뀜
     # (좌표는 기존 단일 station 과 동일). _02 는 협업에서 사용하지 않는다.
     packing_station_prim: "/Root/PackingStation_01"
-    packing_station_x: -9.056734933448762
-    packing_station_y: -11.017332251450735
+    # fallback 좌표. 1순위는 prim_structure_file 의 packing_station_prim 줄이고, 이 값은
+    # 그게 없을 때만 쓰인다. main.py 를 다시 돌려 파일에 PackingStation 이 기록되면
+    # 파일 값이 우선하므로, 스테이지에서 옮겼다면 main.py 재실행이 정답이다.
+    packing_station_x: -7.495472350138868
+    packing_station_y: -8.846645491642280
     packing_station_yaw: 0.0
+    # PackingStation 도착 판정(플래너 인수). 이 거리 안에 들어오면 Nav2 를 취소하고
+    # 세운 뒤 삭제 → lift down → 180° 회전으로 넘어간다. Nav2 의 StoppedGoalChecker 는
+    # 1.0 m/s 로 통과할 때 "정지" 조건을 못 채워 목표를 지나쳐 버린다(실측).
+    packing_arrival_tolerance: 0.2
+    # (미사용) 아래 3개는 선언·읽기만 되고 코드 어디에서도 쓰이지 않는다.
+    # 제자리 회전 정렬은 packing_heading_align_* 와 stay_align_* 를 쓴다.
     packing_align_tolerance: 0.12
     packing_align_heading_gain: 1.6
     packing_align_max_angular_speed: 0.35
@@ -178,9 +359,36 @@
     lift_target_position: 0.04
     # lift_cmd_file / lift_state_file: injected at launch from $CAPSTONE_LIFT_DIR
     lift_state_tolerance: 0.02
+    # ★ 2026-08-03 사용자 결정: 양쪽 프로젝트 모두 0.001 로 통일(0.008 에서 되돌림).
+    # 리프트 **상승** 완료 판정 여유. 완료 임계 = lift_target_position - 이 값이므로
+    # 0.001 이면 current >= 0.039 에서 완료 = 목표(0.04)에 사실상 도달한 뒤 후진한다.
+    # 0.008 이면 0.032 에서 완료라 포크가 7 mm 덜 올라온 채 다음 동작이 시작된다.
+    # One_AMR 의 0.008 은 조인트를 텔레포트하지 않고 순수 PD 드라이브로 제어하던
+    # 시기의 정상상태 오차 보정값이었는데, 이후 텔레포트로 롤백하면서 남은 잔재다.
+    # 현재 두 버전의 구동 루프는 AST 동일(오차 1e-4 초과면 set_dof_position 강제)이라
+    # 정상상태 오차가 없고, 실측에서도 current=0.0399 로 매번 도달했다.
     lift_completion_tolerance: 0.001
-    lift_lower_completion_tolerance: 0.02
-    lift_verify_timeout_sec: 5.0
+    # 하강 완료 판정 높이. 0.02 였을 때는 포크가 **아직 2 cm 올라온 채**로 "내려놓기 완료"로
+    # 보고 곧바로 후진해서, 아직 포크에 걸쳐 있던 팔레트를 끌며 넘어뜨렸다(주문 2에서 관측).
+    # 0.005 = 포크가 사실상 완전히 내려온 뒤에야 후진하도록 하는 값(One_AMR 의 접촉/분리
+    # 구간 경계와 동일).
+    # ★ 2026-08-02: 0.005 → 0.001. '다 내려왔다'의 기준을 실제 0 근처로 조인다.
+    # 0.005 는 접촉 구간의 끝(LIFT_LOWER_SLOW_ZONE_BOTTOM)과 같아서, 포크가
+    # 아직 분리 구간(0.005→0)을 내려오는 중에 이미 '완료'로 잡혔다.
+    # 0.000 으로 두지 않는 이유: 관절 미세 오차로 정확히 0 에 못 닿으면 영영 대기.
+    lift_lower_completion_tolerance: 0.001
+    # ★ 2026-08-03: 하강 완료 **이중 게이트**(One_AMR 과 동일). 위 tolerance 로 '다
+    # 내려왔다'를 판정한 뒤, 다시 이만큼 '움직임 없이' 유지돼야 완료로 본다.
+    # 브리지 하강은 2구간 램프(접촉 3.5s + 분리 1.0s)라 지령값이 0 에 닿은 뒤에도
+    # 실제 조인트는 계속 미세하게 내려온다. 그 사이에 로봇이 다음 동작으로 넘어가면
+    # 마찰 50 으로 물린 포크가 팔레트를 끌어 흔들린다. One_AMR 에는 이 게이트가
+    # 있었고 v4_2 에만 없어서, v4_2 에서만 내려놓을 때 흔들림이 발생했다.
+    lift_lower_settle_still_sec: 1.0
+    lift_lower_settle_still_epsilon: 0.0001
+    # ★ 2026-08-03: 5.0 → 35.0 (One_AMR 값). 5.0 은 하강 램프(3.5+1.0=4.5s)에 정지
+    # 확인 1.0s 를 더하면 5.5s 라 **게이트가 항상 타임아웃으로 뚫린다**. 위 이중
+    # 게이트를 넣는 이상 이 값도 함께 올려야 의미가 있다.
+    lift_verify_timeout_sec: 35.0
     lift_timeout_reverse_min_position: 0.005
     lift_publish_count: 10
     lift_publish_period_sec: 0.1
@@ -197,4 +405,19 @@
     repeat_period_sec: 0.5
     subscriber_wait_timeout_sec: 10.0
     amcl_ready_min_messages: 1
-    amcl_ready_settle_sec: 3.0
+    # ★ 2026-07-31: 3.0 → 12.0. 아래 공분산 게이트가 정확한 판정을 하지만, 이 값은
+    # **하한(폴백)** 이다. 공분산이 우연히 일찍 내려가도 최소 이 시간은 기다린다.
+    # 실측: 리셋 후 수렴(cov≤0.035, spread≤0.12)까지 16.9초 걸렸다.
+    # 미션 시간 측정에는 영향 없다 — 타이머는 로봇이 출발할 때부터 잰다.
+    amcl_ready_settle_sec: 12.0
+    # ★ 2026-08-02: 0.05 → 0.0 (비활성). **이 게이트는 통과된 적이 없다.**
+    # AMCL 공분산은 로봇이 움직여야 줄어드는데, 게이트가 열려야 움직인다 —
+    # 정지 상태에서는 0.21~0.25 에서 내려오지 않는다(initialpose 공분산을 0.01 로
+    # 낮춰도 AMCL 이 자체 불확실성 모델로 다시 부풀리므로 효과 없음).
+    # 실측(08-02): AMCL 첫 발행 t=59.5 cov 0.23 → 25초 타임아웃으로 t=85.0 출발
+    #            → 움직이자마자 t=87.2 cov 0.048, t=88.0 cov 0.012 로 1초 만에 수렴.
+    # 즉 판정 기능은 0 이고 회차마다 25초씩 지연만 만든다(30회면 12.5분).
+    # 미수렴 출발 방지는 amcl_ready_settle_sec(12초)가 담당한다.
+    # 되살리려면 0 보다 큰 값을 주면 되지만, 정지 상태에서 닿는 임계(≈0.20)는
+    # 미수렴 상태(0.24)와 거의 붙어 있어 변별력이 없다.
+    amcl_ready_max_covariance: 0.0

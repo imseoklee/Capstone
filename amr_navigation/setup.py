@@ -27,8 +27,11 @@ setup(
     entry_points={
         "console_scripts": [
             "initial_pose_publisher = amr_navigation.initial_pose_publisher:main",
+            "peer_obstacle_publisher = amr_navigation.peer_obstacle_publisher:main",
             "capstone_task_planner = amr_navigation.capstone_task_planner:main",
             "experiment_runner = amr_navigation.experiment_runner:main",
+            "render_kpi = amr_navigation.render_kpi:main",
+            "amcl_diagnostics = amr_navigation.amcl_diagnostics:main",
         ],
     },
 )

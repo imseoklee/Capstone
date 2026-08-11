@@ -36,14 +36,23 @@ from capstone_logic import (  # type: ignore  # noqa: E402
 TARGET_PALLET = "PalletBin_A_02"
 TOP_LEVEL_PREFIX = "/Root/"
 TOP_LEVEL_DEPTH = 2
+PALLET_KEYWORD = "PalletBin"
+# PackingStation 도 같은 파일에 기록한다. 플래너의 _compute_packing_station_pose 가
+# 이 파일에서 좌표를 찾고, 없으면 pallet_rules.yaml 의 하드코딩 값으로 fallback 한다
+# (둘이 어긋나면 조용히 엉뚱한 곳으로 배달하게 된다).
+# 접두어로 매칭하므로 PackingStation / PackingStation_01 / _02 가 모두 잡힌다.
+STATION_KEYWORD = "PackingStation"
 
 
-def load_stage_top_level_pallets(stage: Usd.Stage) -> dict[str, PalletSpec]:
-    pallets: dict[str, PalletSpec] = {}
+def load_stage_top_level_prims(
+    stage: Usd.Stage, keyword: str
+) -> dict[str, PalletSpec]:
+    """`/Root/<keyword>*` 최상위 prim 들의 월드 좌표를 읽는다."""
+    prims: dict[str, PalletSpec] = {}
     cache = UsdGeom.XformCache(Usd.TimeCode.Default())
     for prim in stage.Traverse():
         path = str(prim.GetPath())
-        if "PalletBin" not in path:
+        if keyword not in path:
             continue
         if not path.startswith(TOP_LEVEL_PREFIX):
             continue
@@ -53,7 +62,7 @@ def load_stage_top_level_pallets(stage: Usd.Stage) -> dict[str, PalletSpec]:
         transform = cache.GetLocalToWorldTransform(prim)
         translation = transform.ExtractTranslation()
         name = prim.GetName()
-        pallets[name] = PalletSpec(
+        prims[name] = PalletSpec(
             name=name,
             prim_path=path,
             pose=Pose3D(
@@ -62,7 +71,11 @@ def load_stage_top_level_pallets(stage: Usd.Stage) -> dict[str, PalletSpec]:
                 float(translation[2]),
             ),
         )
-    return pallets
+    return prims
+
+
+def load_stage_top_level_pallets(stage: Usd.Stage) -> dict[str, PalletSpec]:
+    return load_stage_top_level_prims(stage, PALLET_KEYWORD)
 
 
 def load_stage_robot_specs(stage: Usd.Stage) -> dict[str, RobotSpec]:
@@ -97,21 +110,21 @@ def load_stage_robot_specs(stage: Usd.Stage) -> dict[str, RobotSpec]:
     return robots
 
 
-def save_top_level_pallets(pallets: dict[str, PalletSpec], output_path: str) -> None:
+def save_prim_structure(prims: dict[str, PalletSpec], output_path: str) -> None:
     lines = []
-    for pallet in sorted(pallets.values(), key=lambda item: item.name):
+    for spec in sorted(prims.values(), key=lambda item: item.name):
         lines.append(
             "%s | position=(%.6f, %.6f, %.6f)"
             % (
-                pallet.prim_path,
-                pallet.pose.x,
-                pallet.pose.y,
-                pallet.pose.z,
+                spec.prim_path,
+                spec.pose.x,
+                spec.pose.y,
+                spec.pose.z,
             )
         )
     with open(output_path, "w", encoding="utf-8") as output_file:
         output_file.write("\n".join(lines) + ("\n" if lines else ""))
-    print(f"[SAVE] Wrote top-level pallet structure to {output_path}")
+    print(f"[SAVE] Wrote prim structure ({len(lines)} prim(s)) to {output_path}")
 
 
 def save_robot_specs(robots: dict[str, RobotSpec], output_path: str) -> None:
@@ -172,8 +185,20 @@ def main() -> None:
         raise RuntimeError("No stage is currently open in Isaac Sim.")
 
     pallets = load_stage_top_level_pallets(stage)
+    stations = load_stage_top_level_prims(stage, STATION_KEYWORD)
     robots = load_stage_robot_specs(stage)
-    save_top_level_pallets(pallets, PRIM_STRUCTURE_FILE)
+    if stations:
+        for station in sorted(stations.values(), key=lambda item: item.name):
+            print(
+                "[STATION] %s position=(%.6f, %.6f, %.6f)"
+                % (station.prim_path, station.pose.x, station.pose.y, station.pose.z)
+            )
+    else:
+        print(
+            "[STATION][WARN] No /Root/%s* prim found — the planner will fall back to "
+            "packing_station_x/y in pallet_rules.yaml." % STATION_KEYWORD
+        )
+    save_prim_structure({**pallets, **stations}, PRIM_STRUCTURE_FILE)
     save_robot_specs(robots, ROBOT_STRUCTURE_FILE)
     plan_target_blocker_assignment(pallets, robots, TARGET_PALLET)
     print("[DONE] Capstone main completed.")

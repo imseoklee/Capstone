@@ -1,0 +1,793 @@
+{
+  "status": "completed",
+  "kpi_basis": "work_completion_excl_return",
+  "updated_ros_time_sec": 5754.05,
+  "mission_start_time": 4994.0,
+  "work_end_time": 5702.8,
+  "mission_end_time": 5754.05,
+  "total_time_sec": 760.05,
+  "total_processing_time_sec": 708.8,
+  "mean_order_processing_time_sec": 118.133,
+  "total_with_return_sec": 760.05,
+  "return_time_sec": 51.25,
+  "amr1": {
+    "namespace": "iw_hub_ros_01",
+    "role": "blocker_remover",
+    "idle_entry_condition": "last order LOWERING (blocker re-placed) complete",
+    "idle_start_time": 5702.8,
+    "active_total_sec": 708.8,
+    "nav2_total_sec": 105.333,
+    "category_totals_sec": {
+      "이동": 154.85,
+      "대기": 0.0,
+      "재배치": 347.6,
+      "재배치 중 대기": 237.9,
+      "PackingStation 이동": 0.0,
+      "복귀": 71.8
+    },
+    "distance_total_m": 273.257
+  },
+  "amr2": {
+    "namespace": "iw_hub_ros",
+    "role": "target_retriever",
+    "idle_entry_condition": "last order target dropped at PackingStation",
+    "idle_start_time": 5701.3,
+    "active_total_sec": 707.3,
+    "nav2_total_sec": 313.233,
+    "category_totals_sec": {
+      "이동": 138.0,
+      "대기": 105.233,
+      "재배치": 216.2,
+      "재배치 중 대기": 0.0,
+      "PackingStation 이동": 174.55,
+      "복귀": 43.167
+    },
+    "distance_total_m": 271.5
+  },
+  "orders": [
+    {
+      "target_name": "PalletBin_E_02",
+      "blocker_name": "PalletBin_E_01",
+      "amr1": {
+        "nav_to_predock_start": 4994.0,
+        "nav_to_predock_end": 5017.25,
+        "digging_start": 5017.25,
+        "lift_up_complete": 5033.0,
+        "stay_zone_arrival": 5040.35,
+        "move_to_relocation_start": 5071.0,
+        "relocation_dock_complete": 5101.95,
+        "relocation_placed": 5109.5,
+        "returning_start": 5109.5,
+        "role_finished": 5113.55
+      },
+      "amr2": {
+        "delay_start": 4992.817,
+        "delay_end": 4997.0,
+        "approaching_gate_start": 5024.2,
+        "wait_at_gate_start": 5027.0,
+        "resume_to_predock_start": 5039.6,
+        "first_pre_dock_arrival": 5039.6,
+        "digging_start": 5039.6,
+        "lift_up_complete": 5062.3,
+        "transport_back_complete": 5066.25,
+        "packing_align_complete": 5069.25,
+        "nav_to_packing_start": 5069.25,
+        "packing_arrival": 5102.8,
+        "packing_delete_done": 5099.2,
+        "role_finished": 5107.25
+      },
+      "amr1_phase_durations_sec": [
+        [
+          "이동",
+          23.250001211999916
+        ],
+        [
+          "재배치",
+          15.750000822000402
+        ],
+        [
+          "재배치",
+          7.350000382999497
+        ],
+        [
+          "재배치 중 대기",
+          30.65000159900046
+        ],
+        [
+          "재배치",
+          30.95000161400003
+        ],
+        [
+          "재배치",
+          7.550000393999653
+        ],
+        [
+          "재배치",
+          0.0
+        ],
+        [
+          "복귀",
+          4.050000211000224
+        ]
+      ],
+      "amr2_phase_durations_sec": [
+        [
+          "대기",
+          4.1833335510000325
+        ],
+        [
+          "이동",
+          27.20000141899982
+        ],
+        [
+          "이동",
+          2.800000146000457
+        ],
+        [
+          "대기",
+          12.600000656999327
+        ],
+        [
+          "재배치",
+          22.70000118400003
+        ],
+        [
+          "재배치",
+          3.950000206000368
+        ],
+        [
+          "PackingStation 이동",
+          3.0000001560001692
+        ],
+        [
+          "PackingStation 이동",
+          29.950001563000114
+        ],
+        [
+          "PackingStation 이동",
+          3.6000001869997504
+        ],
+        [
+          "복귀",
+          4.450000232000093
+        ]
+      ],
+      "amr1_category_totals_sec": {
+        "이동": 23.25,
+        "대기": 0.0,
+        "재배치": 61.6,
+        "재배치 중 대기": 30.65,
+        "PackingStation 이동": 0.0,
+        "복귀": 4.05
+      },
+      "amr2_category_totals_sec": {
+        "이동": 30.0,
+        "대기": 16.783,
+        "재배치": 26.65,
+        "재배치 중 대기": 0.0,
+        "PackingStation 이동": 36.55,
+        "복귀": 4.45
+      }
+    },
+    {
+      "target_name": "PalletBin_K_02",
+      "blocker_name": "PalletBin_K_01",
+      "amr1": {
+        "nav_to_predock_start": 5107.25,
+        "nav_to_predock_end": 5136.25,
+        "digging_start": 5136.25,
+        "lift_up_complete": 5151.8,
+        "stay_zone_arrival": 5159.15,
+        "move_to_relocation_start": 5192.4,
+        "relocation_dock_complete": 5218.05,
+        "relocation_placed": 5225.6,
+        "returning_start": 5225.6,
+        "role_finished": 5229.65
+      },
+      "amr2": {
+        "delay_start": 5113.55,
+        "delay_end": 5116.6,
+        "approaching_gate_start": 5122.2,
+        "wait_at_gate_start": 5140.4,
+        "resume_to_predock_start": 5158.4,
+        "first_pre_dock_arrival": 5158.4,
+        "digging_start": 5158.4,
+        "lift_up_complete": 5184.2,
+        "transport_back_complete": 5188.45,
+        "packing_align_complete": 5190.55,
+        "nav_to_packing_start": 5190.55,
+        "packing_arrival": 5214.3,
+        "packing_delete_done": 5210.7,
+        "role_finished": 5218.85
+      },
+      "amr1_phase_durations_sec": [
+        [
+          "이동",
+          29.000001512999916
+        ],
+        [
+          "재배치",
+          15.550000811000245
+        ],
+        [
+          "재배치",
+          7.350000382999497
+        ],
+        [
+          "재배치 중 대기",
+          33.25000173399985
+        ],
+        [
+          "재배치",
+          25.65000133800004
+        ],
+        [
+          "재배치",
+          7.550000394000563
+        ],
+        [
+          "재배치",
+          0.0
+        ],
+        [
+          "복귀",
+          4.050000210999315
+        ]
+      ],
+      "amr2_phase_durations_sec": [
+        [
+          "대기",
+          3.0500001589998647
+        ],
+        [
+          "이동",
+          5.600000292000004
+        ],
+        [
+          "이동",
+          18.20000094900024
+        ],
+        [
+          "대기",
+          18.00000093899962
+        ],
+        [
+          "재배치",
+          25.8000013460005
+        ],
+        [
+          "재배치",
+          4.250000220999937
+        ],
+        [
+          "PackingStation 이동",
+          2.10000011000011
+        ],
+        [
+          "PackingStation 이동",
+          20.15000105099989
+        ],
+        [
+          "PackingStation 이동",
+          3.6000001869997504
+        ],
+        [
+          "복귀",
+          4.550000237999484
+        ]
+      ],
+      "amr1_category_totals_sec": {
+        "이동": 29.0,
+        "대기": 0.0,
+        "재배치": 56.1,
+        "재배치 중 대기": 33.25,
+        "PackingStation 이동": 0.0,
+        "복귀": 4.05
+      },
+      "amr2_category_totals_sec": {
+        "이동": 23.8,
+        "대기": 21.05,
+        "재배치": 30.05,
+        "재배치 중 대기": 0.0,
+        "PackingStation 이동": 25.85,
+        "복귀": 4.55
+      }
+    },
+    {
+      "target_name": "PalletBin_B_02",
+      "blocker_name": "PalletBin_B_01",
+      "amr1": {
+        "nav_to_predock_start": 5218.85,
+        "nav_to_predock_end": 5242.35,
+        "digging_start": 5242.35,
+        "lift_up_complete": 5259.2,
+        "stay_zone_arrival": 5266.75,
+        "move_to_relocation_start": 5306.2,
+        "relocation_dock_complete": 5330.75,
+        "relocation_placed": 5338.3,
+        "returning_start": 5338.3,
+        "role_finished": 5342.55
+      },
+      "amr2": {
+        "delay_start": 5229.65,
+        "delay_end": 5232.8,
+        "approaching_gate_start": 5236.6,
+        "wait_at_gate_start": 5256.0,
+        "resume_to_predock_start": 5266.0,
+        "first_pre_dock_arrival": 5266.0,
+        "digging_start": 5266.0,
+        "lift_up_complete": 5297.1,
+        "transport_back_complete": 5301.15,
+        "packing_align_complete": 5304.45,
+        "nav_to_packing_start": 5304.45,
+        "packing_arrival": 5329.7,
+        "packing_delete_done": 5326.1,
+        "role_finished": 5334.05
+      },
+      "amr1_phase_durations_sec": [
+        [
+          "이동",
+          23.500001225000233
+        ],
+        [
+          "재배치",
+          16.850000879000618
+        ],
+        [
+          "재배치",
+          7.550000393999653
+        ],
+        [
+          "재배치 중 대기",
+          39.45000205700035
+        ],
+        [
+          "재배치",
+          24.550001280999822
+        ],
+        [
+          "재배치",
+          7.550000393999653
+        ],
+        [
+          "재배치",
+          0.0
+        ],
+        [
+          "복귀",
+          4.250000220999937
+        ]
+      ],
+      "amr2_phase_durations_sec": [
+        [
+          "대기",
+          3.1500001640006303
+        ],
+        [
+          "이동",
+          3.800000197999907
+        ],
+        [
+          "이동",
+          19.400001011999848
+        ],
+        [
+          "대기",
+          10.000000521999937
+        ],
+        [
+          "재배치",
+          31.10000162199958
+        ],
+        [
+          "재배치",
+          4.050000211000224
+        ],
+        [
+          "PackingStation 이동",
+          3.300000172000182
+        ],
+        [
+          "PackingStation 이동",
+          21.650001128999975
+        ],
+        [
+          "PackingStation 이동",
+          3.6000001880001946
+        ],
+        [
+          "복귀",
+          4.350000227000237
+        ]
+      ],
+      "amr1_category_totals_sec": {
+        "이동": 23.5,
+        "대기": 0.0,
+        "재배치": 56.5,
+        "재배치 중 대기": 39.45,
+        "PackingStation 이동": 0.0,
+        "복귀": 4.25
+      },
+      "amr2_category_totals_sec": {
+        "이동": 23.2,
+        "대기": 13.15,
+        "재배치": 35.15,
+        "재배치 중 대기": 0.0,
+        "PackingStation 이동": 28.55,
+        "복귀": 4.35
+      }
+    },
+    {
+      "target_name": "PalletBin_H_02",
+      "blocker_name": "PalletBin_H_01",
+      "amr1": {
+        "nav_to_predock_start": 5334.05,
+        "nav_to_predock_end": 5350.05,
+        "digging_start": 5350.05,
+        "lift_up_complete": 5366.4,
+        "stay_zone_arrival": 5374.05,
+        "move_to_relocation_start": 5445.0,
+        "relocation_dock_complete": 5468.85,
+        "relocation_placed": 5476.4,
+        "returning_start": 5476.4,
+        "role_finished": 5480.45
+      },
+      "amr2": {
+        "delay_start": 5342.55,
+        "delay_end": 5345.6,
+        "approaching_gate_start": 5361.6,
+        "wait_at_gate_start": 5361.8,
+        "resume_to_predock_start": 5373.6,
+        "first_pre_dock_arrival": 5373.6,
+        "digging_start": 5373.6,
+        "lift_up_complete": 5437.2,
+        "transport_back_complete": 5441.35,
+        "packing_align_complete": 5443.15,
+        "nav_to_packing_start": 5443.15,
+        "packing_arrival": 5461.75,
+        "packing_delete_done": 5458.15,
+        "role_finished": 5466.15
+      },
+      "amr1_phase_durations_sec": [
+        [
+          "이동",
+          16.000000833999366
+        ],
+        [
+          "재배치",
+          16.350000852999983
+        ],
+        [
+          "재배치",
+          7.650000399000419
+        ],
+        [
+          "재배치 중 대기",
+          70.9500036999998
+        ],
+        [
+          "재배치",
+          23.85000124399994
+        ],
+        [
+          "재배치",
+          7.550000393999653
+        ],
+        [
+          "재배치",
+          0.0
+        ],
+        [
+          "복귀",
+          4.050000211000224
+        ]
+      ],
+      "amr2_phase_durations_sec": [
+        [
+          "대기",
+          3.0500001589998647
+        ],
+        [
+          "이동",
+          16.00000083500072
+        ],
+        [
+          "이동",
+          0.20000000999971235
+        ],
+        [
+          "대기",
+          11.800000616000034
+        ],
+        [
+          "재배치",
+          63.6000033170003
+        ],
+        [
+          "재배치",
+          4.150000215999171
+        ],
+        [
+          "PackingStation 이동",
+          1.8000000940000973
+        ],
+        [
+          "PackingStation 이동",
+          15.000000781999915
+        ],
+        [
+          "PackingStation 이동",
+          3.6000001880001946
+        ],
+        [
+          "복귀",
+          4.400000229000398
+        ]
+      ],
+      "amr1_category_totals_sec": {
+        "이동": 16.0,
+        "대기": 0.0,
+        "재배치": 55.4,
+        "재배치 중 대기": 70.95,
+        "PackingStation 이동": 0.0,
+        "복귀": 4.05
+      },
+      "amr2_category_totals_sec": {
+        "이동": 16.2,
+        "대기": 14.85,
+        "재배치": 67.75,
+        "재배치 중 대기": 0.0,
+        "PackingStation 이동": 20.4,
+        "복귀": 4.4
+      }
+    },
+    {
+      "target_name": "PalletBin_F_02",
+      "blocker_name": "PalletBin_F_01",
+      "amr1": {
+        "nav_to_predock_start": 5466.15,
+        "nav_to_predock_end": 5494.15,
+        "digging_start": 5494.15,
+        "lift_up_complete": 5510.4,
+        "stay_zone_arrival": 5517.95,
+        "move_to_relocation_start": 5550.2,
+        "relocation_dock_complete": 5583.85,
+        "relocation_placed": 5591.4,
+        "returning_start": 5591.4,
+        "role_finished": 5595.55
+      },
+      "amr2": {
+        "delay_start": 5480.45,
+        "delay_end": 5483.6,
+        "approaching_gate_start": 5503.6,
+        "wait_at_gate_start": 5506.0,
+        "resume_to_predock_start": 5517.2,
+        "first_pre_dock_arrival": 5517.2,
+        "digging_start": 5517.2,
+        "lift_up_complete": 5541.5,
+        "transport_back_complete": 5545.55,
+        "packing_align_complete": 5548.55,
+        "nav_to_packing_start": 5548.55,
+        "packing_arrival": 5578.7,
+        "packing_delete_done": 5575.1,
+        "role_finished": 5583.35
+      },
+      "amr1_phase_durations_sec": [
+        [
+          "이동",
+          28.000001460999556
+        ],
+        [
+          "재배치",
+          16.250000847000592
+        ],
+        [
+          "재배치",
+          7.550000393999653
+        ],
+        [
+          "재배치 중 대기",
+          32.2500016820004
+        ],
+        [
+          "재배치",
+          33.65000175499972
+        ],
+        [
+          "재배치",
+          7.550000393999653
+        ],
+        [
+          "재배치",
+          0.0
+        ],
+        [
+          "복귀",
+          4.15000021600008
+        ]
+      ],
+      "amr2_phase_durations_sec": [
+        [
+          "대기",
+          3.150000165000165
+        ],
+        [
+          "이동",
+          20.00000104300034
+        ],
+        [
+          "이동",
+          2.4000001249996785
+        ],
+        [
+          "대기",
+          11.200000584000009
+        ],
+        [
+          "재배치",
+          24.30000126699997
+        ],
+        [
+          "재배치",
+          4.050000211000224
+        ],
+        [
+          "PackingStation 이동",
+          3.000000156999704
+        ],
+        [
+          "PackingStation 이동",
+          26.55000138500054
+        ],
+        [
+          "PackingStation 이동",
+          3.6000001869997504
+        ],
+        [
+          "복귀",
+          4.65000024300025
+        ]
+      ],
+      "amr1_category_totals_sec": {
+        "이동": 28.0,
+        "대기": 0.0,
+        "재배치": 65.0,
+        "재배치 중 대기": 32.25,
+        "PackingStation 이동": 0.0,
+        "복귀": 4.15
+      },
+      "amr2_category_totals_sec": {
+        "이동": 22.4,
+        "대기": 14.35,
+        "재배치": 28.35,
+        "재배치 중 대기": 0.0,
+        "PackingStation 이동": 33.15,
+        "복귀": 4.65
+      }
+    },
+    {
+      "target_name": "PalletBin_L_02",
+      "blocker_name": "PalletBin_L_01",
+      "amr1": {
+        "nav_to_predock_start": 5583.35,
+        "nav_to_predock_end": 5618.45,
+        "digging_start": 5618.45,
+        "lift_up_complete": 5636.7,
+        "stay_zone_arrival": 5643.85,
+        "move_to_relocation_start": 5675.2,
+        "relocation_dock_complete": 5695.25,
+        "relocation_placed": 5702.8,
+        "returning_start": 5702.8,
+        "role_finished": 5754.05
+      },
+      "amr2": {
+        "delay_start": 5595.55,
+        "delay_end": 5598.6,
+        "approaching_gate_start": 5600.0,
+        "wait_at_gate_start": 5621.0,
+        "resume_to_predock_start": 5643.0,
+        "first_pre_dock_arrival": 5643.0,
+        "digging_start": 5643.0,
+        "lift_up_complete": 5667.2,
+        "transport_back_complete": 5671.25,
+        "packing_align_complete": 5673.35,
+        "nav_to_packing_start": 5673.35,
+        "packing_arrival": 5701.3,
+        "packing_delete_done": 5697.7,
+        "role_finished": 5722.067
+      },
+      "amr1_phase_durations_sec": [
+        [
+          "이동",
+          35.100001830999645
+        ],
+        [
+          "재배치",
+          18.250000950999492
+        ],
+        [
+          "재배치",
+          7.150000373000694
+        ],
+        [
+          "재배치 중 대기",
+          31.3500016349999
+        ],
+        [
+          "재배치",
+          20.050001046000034
+        ],
+        [
+          "재배치",
+          7.550000393999653
+        ],
+        [
+          "재배치",
+          0.0
+        ],
+        [
+          "복귀",
+          51.25000267300038
+        ]
+      ],
+      "amr2_phase_durations_sec": [
+        [
+          "대기",
+          3.0500001589998647
+        ],
+        [
+          "이동",
+          1.4000000730002284
+        ],
+        [
+          "이동",
+          21.00000109499979
+        ],
+        [
+          "대기",
+          22.000001148000592
+        ],
+        [
+          "재배치",
+          24.200001261999205
+        ],
+        [
+          "재배치",
+          4.050000211000224
+        ],
+        [
+          "PackingStation 이동",
+          2.10000011000011
+        ],
+        [
+          "PackingStation 이동",
+          24.350001269999666
+        ],
+        [
+          "PackingStation 이동",
+          3.60000018700066
+        ],
+        [
+          "복귀",
+          20.766667750000124
+        ]
+      ],
+      "amr1_category_totals_sec": {
+        "이동": 35.1,
+        "대기": 0.0,
+        "재배치": 53.0,
+        "재배치 중 대기": 31.35,
+        "PackingStation 이동": 0.0,
+        "복귀": 51.25
+      },
+      "amr2_category_totals_sec": {
+        "이동": 22.4,
+        "대기": 25.05,
+        "재배치": 28.25,
+        "재배치 중 대기": 0.0,
+        "PackingStation 이동": 30.05,
+        "복귀": 20.767
+      }
+    }
+  ]
+}
