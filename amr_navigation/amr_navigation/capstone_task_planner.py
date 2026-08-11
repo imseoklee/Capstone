@@ -3,6 +3,7 @@ from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 import fcntl
 import json
 from nav2_msgs.action import NavigateToPose
+from nav2_msgs.srv import ClearEntireCostmap
 import math
 import os
 import rclpy
@@ -15,10 +16,12 @@ from amr_navigation.capstone_logic import (
     NAV2_NAMESPACE_BY_ROBOT,
     PRIM_STRUCTURE_FILE,
     ROBOT_STRUCTURE_FILE,
+    PalletSpec,
     Pose3D,
     PreDockProcessResult,
     blocker_name_from_target,
     load_named_prim_pose,
+    load_named_prims_by_prefix,
     load_order_list,
     load_robot_specs,
     load_top_level_pallets,
@@ -66,15 +69,95 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter(
             "order_status_file", os.path.join(_LIFT_CONFIG_DIR, "order_status.json")
         )
+        # 회차(trial) 전역 마크: 두 플래너가 별도 프로세스라 "첫 AMR 이 움직인 시각"과
+        # "마지막 팔레트가 PackingStation 에서 사라진 시각"을 인스턴스 로컬 metrics 로는
+        # 알 수 없다. order_status_file 과 같은 fcntl 파일락 JSON 으로 공유한다.
+        self.declare_parameter(
+            "experiment_marks_file",
+            os.path.join(_LIFT_CONFIG_DIR, "experiment_marks.json"),
+        )
         self.declare_parameter("prim_structure_file", PRIM_STRUCTURE_FILE)
         self.declare_parameter("robot_structure_file", ROBOT_STRUCTURE_FILE)
         self.declare_parameter("goal_frame_id", "map")
         self.declare_parameter("pre_dock_distance", 2.0)
         self.declare_parameter("pre_dock_position_handoff_tolerance", 0.1)
         self.declare_parameter("amr2_pre_dock_position_handoff_tolerance", 0.4)
+        # Nav2 는 xy_goal_tolerance(0.25 m) 안에만 들어오면 goal 성공으로 처리한다. 그래서
+        # pre_dock 에서 최대 0.25 m 어긋난 채로 수동 도킹이 시작되고, 그 오차가 dock 구간의
+        # cross-track 오차로 그대로 이어져 lift/하역 정밀도를 떨어뜨린다. Nav2 도착 후
+        # 플래너가 정확한 pre_dock 좌표까지 직접 기어가는 미세접근 단계.
+        self.declare_parameter("pre_dock_fine_approach_enabled", True)
+        self.declare_parameter("pre_dock_fine_approach_tolerance", 0.03)
+        self.declare_parameter("pre_dock_fine_approach_speed", 0.12)
+        self.declare_parameter("pre_dock_fine_approach_align_tolerance", 0.12)
+        self.declare_parameter("pre_dock_fine_approach_heading_gain", 1.2)
+        self.declare_parameter("pre_dock_fine_approach_max_angular_speed", 0.5)
+        self.declare_parameter("pre_dock_fine_approach_timeout_sec", 12.0)
         self.declare_parameter("axis_tolerance", 0.1)
         self.declare_parameter("amcl_ready_min_messages", 5)
         self.declare_parameter("amcl_ready_settle_sec", 3.0)
+        # ★ 2026-07-31: 출발 게이트에 **수렴 조건**을 추가한다.
+        # 기존 게이트는 "메시지 1개 + 3초 경과"뿐이라 AMCL 이 아직 퍼져 있어도
+        # 출발했다. 실측(리셋 후 회차): 주행 시작 시점 cov=0.255 / spread=0.51 m /
+        # particles=1873 로, 정상 주행값(cov≤0.035, spread≤0.12, 501)의 7배·4배였다.
+        # 그 상태의 평균 pose 를 믿고 Nav2 가 경로를 짜니 벽 쪽으로 붙어 이상하게
+        # 달리다가 **16.9초 뒤 수렴하고서야** 제 경로로 돌아왔다. 그 사이 팔레트를
+        # 들이받아 다음 리셋에서 되돌릴 팔레트가 4개 → 7~11개로 늘고, 그 텔레포트가
+        # 팔레트를 튀게 만드는 2차 피해까지 있었다.
+        # 0 이하이면 비활성(기존 동작).
+        self.declare_parameter("amcl_ready_max_covariance", 0.05)
+        # ★ 위 게이트는 **반드시 타임아웃이 있어야 한다**. AMCL 공분산은 로봇이
+        # 움직여야 줄어드는데(스캔 정합), 게이트가 열려야 움직인다 → 교착.
+        # 실측 사고(07-31): 정지 상태 cov 가 0.236~0.262 에서 내려오지 않아 두 로봇이
+        # 아예 출발하지 못했다. 이 시간이 지나면 경고를 남기고 그냥 출발시킨다.
+        self.declare_parameter("amcl_ready_covariance_timeout_sec", 25.0)
+        # === AMCL 발산 방어 ===
+        # 30회 실험 실측: 28회차에 AMCL 이 수치적으로 폭발해 pose 가
+        # (118378, -1221452) 로 나왔다(맵 범위는 x -9~7, y -11~10). 플래너는 그 값을
+        # 그대로 믿고 목표까지 100만 m 인 move_to_relocation 을 계속 수행하다 멈췄고,
+        # 그 로봇은 29·30회차를 시작조차 못 했다 — **한 번의 발산이 남은 실험 전체를
+        # 죽였다**(실패 6건 중 3건이 이 여파). 발산 자체를 없애는 건 AMCL 튜닝의 몫이고,
+        # 여기서는 **피해를 그 회차 안에 가둔다**.
+        self.declare_parameter("amcl_pose_guard_enabled", True)
+        # 이 절대좌표를 넘으면 명백한 쓰레기 값. 맵 최대 |좌표|가 11 m 이므로 100 m 는
+        # 정상 pose 를 절대 거르지 않으면서 발산은 확실히 잡는다.
+        self.declare_parameter("amcl_pose_max_abs_coordinate", 100.0)
+        # 공분산 상한. 정상 주행 최대 0.035, 리셋 텔레포트 순간 ~150, 발산 589~7.5e11.
+        # 5.0 이면 정상·리셋 직후 수렴값(0.01)은 통과시키고 발산만 거른다.
+        self.declare_parameter("amcl_pose_max_covariance", 5.0)
+        # 유효 pose 가 이 시간 동안 하나도 안 오면 미션을 중단하고 정지시킨다.
+        self.declare_parameter("amcl_pose_guard_timeout_sec", 30.0)
+        # ★ 2026-08-04: 회차 종료를 '전량 배달' 이 아니라 '전량 배달 + 전원 귀가' 로
+        # 바꾸면서 생긴 파라미터들. 귀가가 끝나지 않으면 회차가 매달리므로 상한을 둔다.
+        # 기준 시각은 marks["last_delivery_sec"] (= 두 인스턴스가 동일하게 읽는 값)이다.
+        # 로컬 now() 기준으로 하면 두 프로세스가 서로 다른 순간에 포기해 한쪽만 회차를
+        # 끝내고 다른 쪽은 계속 기다린다.
+        self.declare_parameter("home_return_timeout_sec", 150.0)
+        # Nav2 goal succeeded 를 못 받아도 실제로 슬롯에 서 있으면 도착으로 친다.
+        # xy_goal_tolerance(0.25) + 여유.
+        self.declare_parameter("home_arrival_tolerance_m", 0.40)
+        self.declare_parameter("home_arrival_settle_sec", 1.0)
+        # 귀가 goal 이 거부/ABORT 되면 이 횟수만큼 다시 쏜다. 0 이면 재시도 없음.
+        self.declare_parameter("home_goal_max_retries", 2)
+        # ★ 2026-08-10: 귀가 이외의 모든 Nav2 goal 에도 같은 재시도를 준다.
+        # 예전에는 amr1_return_home 만 재시도했고 나머지 스테이지
+        # (amr1_pre_dock / amr2_pre_dock / *_packing_station / amr1_replace_pre_dock)
+        # 는 ABORT 되면 경고만 찍고 방치했다. 그러면 로봇이 그 자리에 선 채로 남고,
+        # AMCL 은 update_min_d 미만이라 pose 발행을 멈추며, amcl_pose_guard 가 그
+        # 침묵을 발산으로 오해해 **정상 회차가 diverged 로 기록**된다.
+        # 실측(2026-08-08, 주문 5개 10회): Nav2 "Failed to make progress" 121회 /
+        # "Aborting" 146회가 났는데 플래너가 인지한 건 7건뿐이었고, 실패 8건 중 6건이
+        # 이 경로였다.
+        self.declare_parameter("nav_goal_max_retries", 3)
+        # 재전송 전 지연. 즉시 다시 쏘면 costmap 이 그대로라 같은 이유로 또 ABORT 된다.
+        self.declare_parameter("nav_goal_retry_delay_sec", 2.0)
+        # 재전송 전 그 로봇의 local/global costmap 을 비운다. ABORT 의 실제 원인이
+        # 상대 로봇 잔상이나 옮겨진 팔레트 마크인 경우가 많아, 이게 없으면 재시도가
+        # 같은 막힌 맵 위에서 반복될 뿐이다.
+        self.declare_parameter("nav_goal_retry_clear_costmap", True)
+        # lift_state 가 NaN 인 채 이 시간을 넘기면 그 회차를 stuck 으로 접는다.
+        # Isaac 브리지가 articulation 을 잃은 상태라 회차를 끝까지 갈 수 없다.
+        self.declare_parameter("lift_stall_timeout_sec", 60.0)
         self.declare_parameter("dock_distance", 1.0)
         self.declare_parameter("dock_speed", 0.12)
         self.declare_parameter("dock_ramp_duration_sec", 1.0)
@@ -181,6 +264,37 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("blocker_repickup_forward_offset", 0.5)
         # target re-pickup destination offset (blocker_repickup_forward_offset 대칭).
         self.declare_parameter("target_repickup_forward_offset", 0.2)
+        # ★ 2026-08-04: 임시배치 팔레트 재픽업 x축 편심 보정 (라인별).
+        # 임시배치는 pre_dock 에서 90° 돌아 놓기 때문에, 도킹 때의 y 편심이 월드 x 축으로
+        # 회전해 바닥에 찍힌다. 재픽업 목표는 '드롭 당시 base_link pose' 라 그 편심이
+        # 전파되지 않아 포크가 팔레트 다리를 친다. 재픽업 목표만 x 로 되밀어 준다.
+        # 부호가 blocker/target 반대인 이유: 두 wait pose 가 pre_dock 기준 서로 반대편이라
+        # 90° 회전 방향도 반대다. D/E/F 와 J/K/L 이 서로 반대인 이유: 두 그룹이 통로를
+        # 사이에 둔 반대편 열이라 pre_dock 접근 방향 자체가 뒤집힌다.
+        # 세 리스트는 **인덱스로 대응**한다(lines[i] ↔ blocker_x[i] ↔ target_x[i]).
+        # 길이가 어긋나면 보정 전체를 끄고 에러를 남긴다 — 잘못된 라인에 엉뚱한 값이
+        # 걸려 팔레트를 치는 것보다 보정 없이 도는 편이 안전하다.
+        self.declare_parameter(
+            "repickup_lateral_offset_lines", ["D", "E", "F", "J", "K", "L"]
+        )
+        self.declare_parameter(
+            "repickup_lateral_offset_blocker_x", [-0.10, -0.10, -0.10, 0.05, 0.05, 0.05]
+        )
+        self.declare_parameter(
+            "repickup_lateral_offset_target_x", [0.10, 0.10, 0.10, -0.05, -0.05, -0.05]
+        )
+        # ★ 2026-08-07: 팔레트 기준 좌표의 라인별 보정. prim_structure 의 값에 더해져
+        # pre_dock / 도킹 / 재배치 등 팔레트 좌표를 쓰는 **모든** 경로에 반영된다.
+        # 예전에는 이 보정을 Map01_prim_structure.txt 에 직접 손으로 써 넣었는데,
+        # 그 파일은 main.py 가 Isaac 스테이지에서 통째로 재생성(open "w")하므로
+        # main.py 를 한 번 돌리는 순간 보정이 통째로 날아갔다(실측 2026-08-07:
+        # D/E/F 의 y −0.10 이 15:21 재생성으로 소실, 10:25 실행은 8.168 / 이후 8.268).
+        # 참값은 prim_structure(스테이지에서 자동 생성), 보정은 여기(YAML) 로 분리한다.
+        # 세 리스트는 repickup_lateral_offset_* 와 같은 방식으로 **인덱스 대응**이며,
+        # 길이가 어긋나면 보정 전체를 끈다. 값은 반드시 소수점 표기(0 이 아니라 0.0).
+        self.declare_parameter("pallet_pose_correction_lines", ["D", "E", "F"])
+        self.declare_parameter("pallet_pose_correction_x", [0.0, 0.0, 0.0])
+        self.declare_parameter("pallet_pose_correction_y", [-0.10, -0.10, -0.10])
         # target pallet 두 번째 dig 시 dock_forward 끝점에서 추가로 이동할 거리.
         # AMR base_link 의 forward shift 보정용. 기본 0.5 m.
         self.declare_parameter("target_dig_extra_forward_distance", 0.5)
@@ -232,6 +346,14 @@ class CapstoneTaskPlanner(Node):
         # lift_align 제자리 정렬을 이 일정 각속도로 구동 (돌파 부스트/브레이크/floor 우회).
         # 20°/6초 ≈ 0.0582 rad/s (YAML 이 실제 값을 덮어씀).
         self.declare_parameter("lift_align_rotation_speed", 0.0582)
+        # lift_align 정지마찰 정체 탈출(_apply_lift_align_stall_boost).
+        # detect_sec 동안 yaw 변화가 epsilon 미만이면 각속도를 scale 배씩 올리고,
+        # 다시 돌기 시작하면 즉시 기본 속도로 되돌린다. 상한은 lift_align 전용
+        # breakaway ceiling(in_place_breakaway_lift_align_static_max_angular_speed).
+        # detect_sec 을 0 이하로 두면 기능 자체가 꺼진다(기존 상수속도 그대로).
+        self.declare_parameter("lift_align_stall_detect_sec", 1.0)
+        self.declare_parameter("lift_align_stall_yaw_epsilon", 0.0035)
+        self.declare_parameter("lift_align_stall_boost_scale", 1.5)
         self.declare_parameter("lift_settle_sec", 1.0)
         self.declare_parameter("lift_precheck_position_tolerance", 0.01)
         self.declare_parameter("lift_precheck_yaw_tolerance", 0.02)
@@ -299,6 +421,10 @@ class CapstoneTaskPlanner(Node):
         self.declare_parameter("packing_station_x", -9.056734933448762)
         self.declare_parameter("packing_station_y", -11.017332251450735)
         self.declare_parameter("packing_station_yaw", 0.0)
+        # 배달지 선착순 선점(_claim_packing_station). prefix 로 시작하는 prim 을 전부
+        # 후보로 모아 y 오름차순(안쪽 먼저)으로 배정한다. 귀가 슬롯과 같은 규칙이다.
+        self.declare_parameter("packing_station_prim_prefix", "/Root/PackingStation")
+        self.declare_parameter("packing_release_distance_m", 2.0)
         # packing 도착 후처리: lift_down → 180° 제자리 회전 → 다음 주문(멀티오더) 또는 완료.
         self.declare_parameter("packing_turn_target_offset_rad", math.pi)
         self.declare_parameter("packing_post_delete_wait_sec", 1.0)
@@ -356,6 +482,9 @@ class CapstoneTaskPlanner(Node):
         self.independent_mode = bool(self.get_parameter("independent_mode").value)
         self.robot_namespace = str(self.get_parameter("robot_namespace").value)
         self.order_status_file = str(self.get_parameter("order_status_file").value)
+        self.experiment_marks_file = str(
+            self.get_parameter("experiment_marks_file").value
+        )
         self.order_file = str(self.get_parameter("order_file").value)
         self._order_list = load_order_list(self.order_file)
         # 파일이 비면 단일 target_pallet 을 1건짜리 주문 큐로 취급한다. 이렇게 하면 두
@@ -373,12 +502,75 @@ class CapstoneTaskPlanner(Node):
         self.amr2_pre_dock_position_handoff_tolerance = float(
             self.get_parameter("amr2_pre_dock_position_handoff_tolerance").value
         )
+        self.pre_dock_fine_approach_enabled = bool(
+            self.get_parameter("pre_dock_fine_approach_enabled").value
+        )
+        self.pre_dock_fine_approach_tolerance = float(
+            self.get_parameter("pre_dock_fine_approach_tolerance").value
+        )
+        self.pre_dock_fine_approach_speed = float(
+            self.get_parameter("pre_dock_fine_approach_speed").value
+        )
+        self.pre_dock_fine_approach_align_tolerance = float(
+            self.get_parameter("pre_dock_fine_approach_align_tolerance").value
+        )
+        self.pre_dock_fine_approach_heading_gain = float(
+            self.get_parameter("pre_dock_fine_approach_heading_gain").value
+        )
+        self.pre_dock_fine_approach_max_angular_speed = float(
+            self.get_parameter("pre_dock_fine_approach_max_angular_speed").value
+        )
+        self.pre_dock_fine_approach_timeout_sec = float(
+            self.get_parameter("pre_dock_fine_approach_timeout_sec").value
+        )
+        self.home_return_timeout_sec = float(
+            self.get_parameter("home_return_timeout_sec").value
+        )
+        self.home_arrival_tolerance_m = float(
+            self.get_parameter("home_arrival_tolerance_m").value
+        )
+        self.home_arrival_settle_sec = float(
+            self.get_parameter("home_arrival_settle_sec").value
+        )
+        self.home_goal_max_retries = int(
+            self.get_parameter("home_goal_max_retries").value
+        )
+        self.nav_goal_max_retries = int(
+            self.get_parameter("nav_goal_max_retries").value
+        )
+        self.nav_goal_retry_delay_sec = float(
+            self.get_parameter("nav_goal_retry_delay_sec").value
+        )
+        self.nav_goal_retry_clear_costmap = bool(
+            self.get_parameter("nav_goal_retry_clear_costmap").value
+        )
+        self.lift_stall_timeout_sec = float(
+            self.get_parameter("lift_stall_timeout_sec").value
+        )
         self.axis_tolerance = float(self.get_parameter("axis_tolerance").value)
         self.amcl_ready_min_messages = int(
             self.get_parameter("amcl_ready_min_messages").value
         )
         self.amcl_ready_settle_sec = float(
             self.get_parameter("amcl_ready_settle_sec").value
+        )
+        self.amcl_ready_max_covariance = float(
+            self.get_parameter("amcl_ready_max_covariance").value
+        )
+        self.amcl_ready_covariance_timeout_sec = float(
+            self.get_parameter("amcl_ready_covariance_timeout_sec").value
+        )
+        self.amcl_pose_guard_enabled = bool(
+            self.get_parameter("amcl_pose_guard_enabled").value
+        )
+        self.amcl_pose_max_abs_coordinate = float(
+            self.get_parameter("amcl_pose_max_abs_coordinate").value
+        )
+        self.amcl_pose_max_covariance = float(
+            self.get_parameter("amcl_pose_max_covariance").value
+        )
+        self.amcl_pose_guard_timeout_sec = float(
+            self.get_parameter("amcl_pose_guard_timeout_sec").value
         )
         self.dock_distance = float(self.get_parameter("dock_distance").value)
         self.dock_speed = float(self.get_parameter("dock_speed").value)
@@ -594,6 +786,7 @@ class CapstoneTaskPlanner(Node):
         self.target_repickup_forward_offset = float(
             self.get_parameter("target_repickup_forward_offset").value
         )
+        self.repickup_lateral_offsets = self._load_repickup_lateral_offsets()
         self.target_dig_extra_forward_distance = float(
             self.get_parameter("target_dig_extra_forward_distance").value
         )
@@ -728,6 +921,15 @@ class CapstoneTaskPlanner(Node):
         )
         self.lift_align_rotation_speed = float(
             self.get_parameter("lift_align_rotation_speed").value
+        )
+        self.lift_align_stall_detect_sec = float(
+            self.get_parameter("lift_align_stall_detect_sec").value
+        )
+        self.lift_align_stall_yaw_epsilon = float(
+            self.get_parameter("lift_align_stall_yaw_epsilon").value
+        )
+        self.lift_align_stall_boost_scale = float(
+            self.get_parameter("lift_align_stall_boost_scale").value
         )
         self.lift_settle_sec = float(self.get_parameter("lift_settle_sec").value)
         self.lift_precheck_position_tolerance = float(
@@ -869,6 +1071,12 @@ class CapstoneTaskPlanner(Node):
         self.packing_station_yaw = float(
             self.get_parameter("packing_station_yaw").value
         )
+        self.packing_station_prim_prefix = str(
+            self.get_parameter("packing_station_prim_prefix").value
+        )
+        self.packing_release_distance_m = float(
+            self.get_parameter("packing_release_distance_m").value
+        )
         self.packing_turn_target_offset_rad = float(
             self.get_parameter("packing_turn_target_offset_rad").value
         )
@@ -939,7 +1147,9 @@ class CapstoneTaskPlanner(Node):
         )
         self.robot_log_dir = str(self.get_parameter("robot_log_dir").value)
         self.result_dir = str(self.get_parameter("result_dir").value)
-        self.pallets = load_top_level_pallets(self.prim_structure_file)
+        self.pallets = self._apply_pallet_pose_corrections(
+            load_top_level_pallets(self.prim_structure_file)
+        )
         self.robots = load_robot_specs(self.robot_structure_file)
         # 거리기반 배정(주문 1개) 판단용: robot_namespace 필터 전 전체 로봇(초기좌표)을
         # 보관한다. 두 인스턴스가 같은 전체 좌표를 보므로 '가장 가까운 로봇' 판정이 결정적.
@@ -962,12 +1172,31 @@ class CapstoneTaskPlanner(Node):
         self._nav_clients: dict[str, ActionClient] = {}
         self._active_nav_context_by_namespace: dict[str, dict] = {}
         self._manual_control_namespaces: set[str] = set()
+        # ★ 2026-08-04 회차 경계 방어: 러너가 리셋(텔레포트)을 걸었는데 플래너가 옛
+        # 명령을 계속 내보내면, 홈으로 순간이동한 로봇이 직전 회차의 phase 그대로
+        # 주행한다. 기존 _experiment_finish_step 의 0 속도 유지는 **전량 배달로 정상
+        # 종료**한 경우에만 발동하므로(all_delivered 필요), 타임아웃·발산으로 끝나는
+        # 비정상 종료에는 방어가 없었다. 이 플래그가 서면 모든 주행이 원천 차단되고
+        # _on_trial_seq 만 해제한다.
+        self._motion_inhibited = False
         self._cmd_vel_publishers: dict[str, object] = {}
         self._lift_trigger_publishers: dict[str, object] = {}
         self._pending_dispatch = None
         self._planning_started = False
         self._amcl_message_counts: dict[str, int] = {}
         self._amcl_first_msg_times: dict[str, object] = {}
+        self._amcl_covariance_by_namespace: dict[str, float] = {}
+        # 발산 방어: 마지막으로 **유효한** pose 를 받은 시각 / 거부 누적 수.
+        self._amcl_last_valid_time: dict[str, object] = {}
+        self._amcl_reject_count: dict[str, int] = {}
+        self._amcl_guard_tripped: dict[str, bool] = {}
+        # 트립 사유: "diverged"(실제 발산, rejected>0) 또는 "stuck"(정지로 인한 침묵).
+        self._guard_trip_reason: dict[str, str] = {}
+        # 리프트 브리지 정지 감시: NaN 이 처음 관측된 시각 / 트립 여부.
+        self._lift_nan_since: dict[str, object] = {}
+        self._lift_stall_tripped: dict[str, bool] = {}
+        # Nav2 재시도 예산 소진으로 회차를 접었는지.
+        self._nav_stuck_tripped: dict[str, bool] = {}
         self._latest_amcl_pose_by_namespace: dict[str, tuple[float, float, float]] = {}
         self._amcl_subscriptions = []
         self._docking_state = None
@@ -1019,46 +1248,96 @@ class CapstoneTaskPlanner(Node):
         self._trial_seq_sub = self.create_subscription(
             Int32, "/experiment/trial_seq", self._on_trial_seq, 10
         )
-        # Phase 2 멀티오더: order_list 가 주어지면 공유 큐를 초기화하고 첫 주문을 예약해
-        # self.target_pallet 로 설정한다(없으면 기존 단일 target_pallet 유지).
-        if self._order_list:
-            self._init_order_status()
-            # 시작하자마자 모든 주문 파레트를 highlight(예약 여부 무관). 각 인스턴스가
-            # order_list 전체를 자기 target_visual 파일에 써도 브리지가 union 하므로 안전.
-            order_prims = [
-                self.pallets[t].prim_path
-                for t in self._order_list
-                if t in self.pallets
-            ]
-            if order_prims:
-                self._write_target_visual_command(order_prims)
-            # 주문 1개면 거리기반 배정: blocker 에 더 가까운 로봇만 예약하고, 먼 로봇은
-            # idle 로 둔다(선착순 락 레이스 대신 결정적으로 가까운 1대가 처리).
-            if len(self._order_list) == 1 and not self._is_closest_robot_for(
-                self._order_list[0]
-            ):
-                self.target_pallet = ""
-                self.get_logger().info(
-                    "Single order: this robot is not the closest to the blocker -> staying idle."
+        # 러너는 teleport 를 걸기 **직전**에 /experiment/abort 를 올린다. trial_seq 는
+        # 재측위 정착 이후에나 오므로(그 사이 공백에 옛 명령이 살아남는다) 이 신호가 메운다.
+        self._abort_sub = self.create_subscription(
+            Bool, "/experiment/abort", self._on_experiment_abort, 10
+        )
+        # 회차 종료(마지막 팔레트 소멸)를 이 인스턴스가 이미 처리한 trial seq. 두 번
+        # 종료 처리하지 않도록 가드로 쓴다.
+        self._experiment_finished_seq = None
+        # 귀가 완료 추적. _home_local_done_sec 는 '이 인스턴스가 귀가를 끝냈다'는 로컬
+        # 사실이고, marks["home_done"] 은 그 사실의 공유본이다. 둘을 나눠 두는 이유:
+        # marks 쓰기가 실패해도(파일 삭제 창) 로컬 사실은 남아 _reassert_home_done 이
+        # 매 틱 다시 시도할 수 있다.
+        self._home_local_done_sec = None
+        self._home_marked_seq = None
+        self._home_goal_retries = 0
+        self._home_close_since = None
+        # stage 별 Nav2 재시도 카운터. 한 회차 안에서 같은 스테이지가 몇 번 ABORT 됐는지
+        # 센다. one-shot 타이머는 참조를 잡고 있지 않으면 GC 되므로 함께 보관한다.
+        self._nav_goal_retries = {}
+        self._nav_retry_timers = {}
+        self._clear_costmap_clients = {}
+        self._experiment_finish_timer = self.create_timer(
+            0.2, self._experiment_finish_step
+        )
+        self._bootstrap_order_assignment("startup")
+
+    def _bootstrap_order_assignment(self, reason: str) -> None:
+        """Phase 2 멀티오더: 공유 큐를 초기화하고 이 로봇 몫의 주문을 예약해
+        self.target_pallet 로 설정한다(없으면 기존 단일 target_pallet 유지).
+
+        기동 시(__init__)와 회차 전환 시(_on_trial_seq) 양쪽에서 호출한다. 회차마다
+        다시 예약하지 않으면 order_status.json 이 전부 done 인 채로 남아 2회차부터
+        주문 큐 전체가 아니라 직전 target_pallet 1건만 반복된다.
+        """
+        if not self._order_list:
+            return
+        self._init_order_status()
+        self._init_experiment_marks()
+        # 회차 종료 게이트가 볼 명부. 주문 배정 여부와 무관하게 무조건 올린다.
+        self._register_home_roster()
+        # 시작하자마자 모든 주문 파레트를 highlight(예약 여부 무관). 각 인스턴스가
+        # order_list 전체를 자기 target_visual 파일에 써도 브리지가 union 하므로 안전.
+        order_prims = [
+            self.pallets[t].prim_path
+            for t in self._order_list
+            if t in self.pallets
+        ]
+        if order_prims:
+            self._write_target_visual_command(order_prims)
+        # 거리기반 배정: order_list 순서로 각 주문을 남은 로봇 중 가장 가까운 로봇에
+        # 결정적으로 배정하고, 이 인스턴스 로봇에 배정된 주문을 원자적으로 예약한다.
+        # (첫 주문=가까운 로봇, 다음=다른 로봇). 배정 없으면(로봇>주문) idle.
+        first_order = self._reserve_assigned_order()
+        if first_order:
+            self.target_pallet = first_order
+            self._mark_order_status(first_order, "in_progress")
+            self.get_logger().info(
+                "Distance-based assignment (%s): reserved %s (queue=%s)."
+                % (reason, first_order, self._order_list)
+            )
+        else:
+            # 예약할 주문이 없다(주문 수 < 로봇 수) → 이 로봇은 idle 로 남긴다.
+            # target_pallet 을 비워 _try_start_planning 이 미션을 시작하지 않게 해서
+            # 기본값 fallback 으로 다른 로봇과 같은 박스에 가는 충돌을 방지한다.
+            # ★ 2026-08-04: 조건을 `elif self.target_pallet:` 에서 `else:` 로 바꿨다.
+            # 1 회차에서 target_pallet 이 "" 로 비워지므로, 2 회차부터는 elif 가 False 라
+            # 이 분기가 아예 실행되지 않았다(로그도 안 찍힘). 아래 슬롯 선점은 매 회차
+            # 필요하므로 조건을 없앤다.
+            self.target_pallet = ""
+            self.get_logger().info(
+                "Multi-order mode (%s): no idle order to reserve -> this robot stays idle."
+                % reason
+            )
+            # 유휴 로봇은 **이동하지 않는다**. 대신 자기가 서 있는 자리를 미리 선점해
+            # 일하는 로봇이 남은 빈 슬롯으로 오게 하고(안 그러면 일하는 로봇이 여기로
+            # 배정돼 그대로 들이받는다), 곧바로 귀가 완료로 표시해 회차 게이트를 연다.
+            own_robot = next(iter(self.robots.values()), None)
+            if own_robot is not None and self.robot_namespace:
+                own_home = Pose3D(
+                    own_robot.pose.x, own_robot.pose.y, own_robot.pose.z
                 )
-                first_order = None
-            else:
-                first_order = self._reserve_next_order()
-            if first_order:
-                self.target_pallet = first_order
-                self._mark_order_status(first_order, "in_progress")
-                self.get_logger().info(
-                    "Multi-order mode: reserved first order %s (queue=%s)."
-                    % (first_order, self._order_list)
+                claimed = self._claim_home_pose(
+                    self.robot_namespace, own_home, prefer=own_home
                 )
-            elif self.target_pallet:
-                # 예약할 주문이 없다(주문 수 < 로봇 수) → 이 로봇은 idle 로 남긴다.
-                # target_pallet 을 비워 _try_start_planning 이 미션을 시작하지 않게 해서
-                # 기본값 fallback 으로 다른 로봇과 같은 박스에 가는 충돌을 방지한다.
-                self.target_pallet = ""
-                self.get_logger().info(
-                    "Multi-order mode: no idle order to reserve at startup -> this robot stays idle."
+                self._log_robot_info(
+                    self.robot_namespace,
+                    "Idle this trial (no order assigned). Holding position and "
+                    "reserving return slot (%.3f, %.3f)." % (claimed.x, claimed.y),
                 )
+                self._mark_home_done("idle: no order assigned for this trial")
 
     def _log_robot_inventory(self) -> None:
         for robot in self.robots.values():
@@ -1079,11 +1358,44 @@ class CapstoneTaskPlanner(Node):
             msg.pose.pose.orientation.z,
             msg.pose.pose.orientation.w,
         )
+        # ★ 발산 방어: 쓰레기 pose 는 **저장 자체를 하지 않는다**. 저장해버리면
+        # 도킹·주행 계산이 그 값을 쓰고, 목표까지 100만 m 같은 상태에 갇힌다.
+        px, py = msg.pose.pose.position.x, msg.pose.pose.position.y
+        pcov = msg.pose.covariance
+        reject = None
+        if self.amcl_pose_guard_enabled:
+            if not all(math.isfinite(v) for v in (px, py, yaw)):
+                reject = "non-finite"
+            elif max(abs(px), abs(py)) > self.amcl_pose_max_abs_coordinate:
+                reject = "out of bounds (|%.1f|, |%.1f| > %.0f m)" % (
+                    px, py, self.amcl_pose_max_abs_coordinate)
+            elif max(pcov[0], pcov[7]) > self.amcl_pose_max_covariance:
+                reject = "covariance %.3f > %.3f" % (
+                    max(pcov[0], pcov[7]), self.amcl_pose_max_covariance)
+        if reject is not None:
+            n = self._amcl_reject_count.get(namespace, 0) + 1
+            self._amcl_reject_count[namespace] = n
+            if n == 1 or n % 50 == 0:
+                self.get_logger().warning(
+                    "AMCL pose rejected for %s (%s). Ignoring this pose; "
+                    "rejected %d in a row." % (namespace, reject, n)
+                )
+            return
+        if self._amcl_reject_count.get(namespace):
+            self.get_logger().info(
+                "AMCL pose for %s is valid again after %d rejected pose(s)."
+                % (namespace, self._amcl_reject_count[namespace])
+            )
+            self._amcl_reject_count[namespace] = 0
+        self._amcl_last_valid_time[namespace] = self.get_clock().now()
         self._latest_amcl_pose_by_namespace[namespace] = (
             msg.pose.pose.position.x,
             msg.pose.pose.position.y,
             yaw,
         )
+        # 출발 게이트용 공분산(위치 대각). AMCL 이 수렴할수록 작아진다.
+        cov = msg.pose.covariance
+        self._amcl_covariance_by_namespace[namespace] = max(cov[0], cov[7])
         count = self._amcl_message_counts.get(namespace, 0) + 1
         self._amcl_message_counts[namespace] = count
         if namespace not in self._amcl_first_msg_times:
@@ -1123,6 +1435,13 @@ class CapstoneTaskPlanner(Node):
         if previous_state == state:
             return
         robot_states[namespace] = state
+        # 상태 진입 시각을 자동 기록한다(간트/KPI 용). 전이 지점마다 개별 호출을 넣으면
+        # 빠뜨리기 쉬워서, 모든 전이가 반드시 지나가는 이 한 곳에서 찍는다(v4_2 와 동일 방식).
+        # _record_result_event 는 이미 값이 있으면 무시하므로 **첫 진입 시각**만 남는다.
+        self._record_result_event(
+            "state_%s" % state,
+            "Mission state entered: %s (%s)" % (state, reason),
+        )
         self._log_robot_info(
             namespace,
             "Mission state changed: %s -> %s (%s)"
@@ -1146,6 +1465,8 @@ class CapstoneTaskPlanner(Node):
             "amr1_move_to_relocation_start_time": None,
             "amr1_relocation_placed_time": None,
             "amr1_home_arrival_time": None,
+            # 주문 큐의 마지막 팔레트가 PackingStation 에서 사라진 시각(전역 마크에서 복사).
+            "final_delivery_time": None,
             "amr1_nav2_total_sec": 0.0,
             "amr1_nav2_segment_start": None,
             "move_duration_logged": False,
@@ -1216,13 +1537,22 @@ class CapstoneTaskPlanner(Node):
             return "계산 대기 중"
         return f"{max(0.0, end - start):.3f} s"
 
-    def _append_result_duration_logs_if_ready(self, metrics: dict) -> None:
-        move_start = metrics.get("amr1_move_start_time")
+    def _append_result_duration_logs_if_ready(
+        self,
+        metrics: dict,
+        global_move_start: float | None = None,
+        mission_finish: float | None = None,
+    ) -> None:
         digging_start = metrics.get("amr1_digging_start_time")
         target_returned_pre_dock_with_load = metrics.get("amr1_target_returned_pre_dock_with_load_time")
         move_to_relocation_start = metrics.get("amr1_move_to_relocation_start_time")
         relocation_placed = metrics.get("amr1_relocation_placed_time")
-        home_arrival = metrics.get("amr1_home_arrival_time")
+        if global_move_start is None:
+            global_move_start = metrics.get("amr1_move_start_time")
+        if mission_finish is None:
+            mission_finish = metrics.get("final_delivery_time")
+        if mission_finish is None:
+            mission_finish = metrics.get("amr1_home_arrival_time")
 
         if (
             not metrics.get("digging_duration_logged", False)
@@ -1250,13 +1580,13 @@ class CapstoneTaskPlanner(Node):
 
         if (
             not metrics.get("total_duration_logged", False)
-            and move_start is not None
-            and home_arrival is not None
+            and global_move_start is not None
+            and mission_finish is not None
         ):
             self._append_result_log(
                 "INFO",
-                "전체 시간 확정: %.3f s (주문 시작 -> AMR1 초기 위치 도착)"
-                % max(0.0, home_arrival - move_start),
+                "전체 시간 확정: %.3f s (첫 AMR 이동 시작 -> 마지막 팔레트 PackingStation 소멸)"
+                % max(0.0, mission_finish - global_move_start),
             )
             metrics["total_duration_logged"] = True
 
@@ -1277,6 +1607,41 @@ class CapstoneTaskPlanner(Node):
         home_arrival = metrics.get("amr1_home_arrival_time")
         amr1_nav2_total = float(metrics.get("amr1_nav2_total_sec", 0.0) or 0.0)
 
+        # 전체 시간의 기준(v4_2 와 통일): 첫 번째 AMR 이 움직이기 시작한 시각 →
+        # 마지막 팔레트가 PackingStation 에서 사라진 시각. 두 값 모두 두 인스턴스에
+        # 걸친 전역 값이라 로컬 metrics 로는 알 수 없어 experiment_marks.json 을 읽는다.
+        marks = self._read_experiment_marks()
+        global_move_start = marks.get("first_move_start_sec")
+        if global_move_start is None:
+            global_move_start = move_start
+        mission_finish = (
+            marks.get("last_delivery_sec") if marks.get("all_delivered") else None
+        )
+        if mission_finish is None:
+            # 멀티오더/마크 파일 없이 단독 실행하는 경우의 폴백(기존 동작).
+            mission_finish = metrics.get("final_delivery_time")
+        if mission_finish is None:
+            mission_finish = home_arrival
+
+        # ★ 2026-08-05: 회차 종점을 **전원 귀가 완료**로 잡는다(v4_2 의 mission_end_time
+        # 과 같은 정의). home_done 은 모든 인스턴스의 귀가 시각을 담으므로 max 를 쓰면
+        # 회차 전체가 끝난 순간이 된다.
+        # 로컬 home_arrival 을 쓰면 안 된다: 먼저 일을 끝낸 로봇은 자기 귀가가 전역
+        # 마지막 배달보다 **이르러** return_time_sec 이 음수가 된다
+        # (실측 2026-08-04, 4주문: iw_hub_ros 가 −86.783).
+        home_done = marks.get("home_done")
+        mission_end = None
+        if isinstance(home_done, dict):
+            secs = [
+                v.get("sec")
+                for v in home_done.values()
+                if isinstance(v, dict) and isinstance(v.get("sec"), (int, float))
+            ]
+            if secs:
+                mission_end = max(secs)
+        if mission_end is None:
+            mission_end = home_arrival   # 단독 실행 폴백
+
         digging_duration = self._format_result_duration(
             digging_start,
             target_returned_pre_dock_with_load,
@@ -1284,11 +1649,53 @@ class CapstoneTaskPlanner(Node):
         relocate_duration = self._format_result_duration(
             move_to_relocation_start, relocation_placed
         )
-        total_duration = self._format_result_duration(move_start, home_arrival)
+        total_duration = self._format_result_duration(
+            global_move_start, mission_end
+        )
 
-        status = "completed" if home_arrival is not None else "running"
-        if move_start is None:
+        # ★ 2026-08-04: 회차 종료가 '전량 배달 + 전원 귀가' 로 바뀌면서 이 게이트가
+        # **필수**가 됐다. 러너는 이 status 만 보고 회차 완료를 판정하므로
+        # (experiment_runner._all_completed), 게이트가 없으면 all_delivered 가 서는
+        # 순간 status 가 completed 로 바뀌고 러너가 곧바로 _send_reset → abort 를 걸어
+        # **귀가 중인 로봇을 세우고 텔레포트**한다. 즉 이 한 줄이 빠지면 귀가 변경이
+        # 통째로 무효가 된다. roster 가 비면(단독 실행) 게이트를 쓰지 않는다.
+        home_gate = (
+            self._experiment_finished_seq == self._current_trial_seq
+            or self._home_gate_open(marks)
+        )
+        status = (
+            "completed" if (mission_finish is not None and home_gate) else "running"
+        )
+        if global_move_start is None:
             status = "initialized"
+        # ★ 발산 방어: 유효 pose 가 끊긴 회차는 결과에 그렇게 남긴다. 러너가 이 상태를
+        # 보고 그 회차를 실패로 처리하면, 타임아웃을 기다리지 않고 곧바로 다음 회차로
+        # 넘어간다(실측: 실패 회차 하나가 15분씩 잡아먹었다).
+        # ★ 2026-08-04: 단, **전량 배달이 끝난 뒤**에는 강등하지 않는다. 위 게이트 때문에
+        # status 가 귀가 완료까지 "running" 으로 머무는 구간이 새로 생겼는데, 그 구간의
+        # 발산으로 이미 성공한 회차를 실패로 뒤집으면 안 된다. 귀가가 끝나지 않는
+        # 경우는 home_return_timeout_sec 이 정상 종료로 회수한다.
+        if (
+            self._amcl_guard_tripped.get(self.robot_namespace)
+            and status != "completed"
+            and not marks.get("all_delivered")
+        ):
+            # ★ 2026-08-10: 트립 사유를 그대로 쓴다. rejected=0 이면 "stuck"(로봇이
+            # 멈춰서 AMCL 이 침묵), rejected>0 이면 "diverged"(실제 발산).
+            # 러너는 둘 다 즉시 실패로 처리하되 집계에서는 구분한다.
+            status = self._guard_trip_reason.get(self.robot_namespace, "diverged")
+        # 리프트 브리지가 멈췄거나 Nav2 재시도를 다 쓴 회차도 즉시 접는다. AMCL 가드는
+        # 이 경우들을 제때 못 잡는다 — 로봇이 선 채라 pose 가 안 나오지만 그 침묵은
+        # 정상이고, 가드가 트립하려면 300초를 더 기다려야 한다.
+        if (
+            (
+                self._lift_stall_tripped.get(self.robot_namespace)
+                or self._nav_stuck_tripped.get(self.robot_namespace)
+            )
+            and status != "completed"
+            and not marks.get("all_delivered")
+        ):
+            status = "stuck"
 
         event_labels = {
             "amr1_move_start_time": "AMR1 MOVE 시작 (주문 시작)",
@@ -1299,6 +1706,7 @@ class CapstoneTaskPlanner(Node):
             "amr1_move_to_relocation_start_time": "AMR1 MOVE_TO_RELOCATION 시작",
             "amr1_relocation_placed_time": "AMR1 blocker pallet 재배치 완료 (LOWERING 완료)",
             "amr1_home_arrival_time": "AMR1 초기 위치 도착",
+            "final_delivery_time": "마지막 팔레트 PackingStation 소멸 (회차 종료)",
         }
 
         markdown_lines = [
@@ -1312,8 +1720,12 @@ class CapstoneTaskPlanner(Node):
             "  AMR1이 DIGGING을 시작한 순간부터 AMR1이 target pallet을 lift한 뒤 shared pre_dock으로 복귀 완료하기 전까지",
             f"- RELOCATE 시간: `{relocate_duration}`",
             "  AMR1이 MOVE_TO_RELOCATION을 시작한 순간부터 LOWERING을 완료할 때까지",
-            f"- 전체 시간: `{total_duration}`",
-            "  주문을 받고 움직이기 시작한 순간부터 AMR1이 초기 위치에 도착할 때까지",
+            f"- 전체 시간(복귀 포함): `{total_duration}`",
+            "  첫 번째 AMR이 움직이기 시작한 순간부터 모든 AMR이 초기 위치로 복귀 완료할 때까지",
+            f"- 작업 시간(복귀 제외): `{self._format_result_duration(global_move_start, mission_finish)}`",
+            "  첫 번째 AMR이 움직이기 시작한 순간부터 마지막 팔레트가 PackingStation에서 사라질 때까지",
+            f"- 복귀 시간: `{self._format_result_duration(mission_finish, mission_end)}`",
+            "  마지막 팔레트가 사라진 순간부터 모든 AMR이 초기 위치로 복귀 완료할 때까지",
             f"- AMR1 Nav2 이동 시간: `{amr1_nav2_total:.3f} s`",
             "  AMR1이 Nav2로 이동한 총 시간 (모든 leg 합계)",
             "",
@@ -1328,20 +1740,53 @@ class CapstoneTaskPlanner(Node):
         payload = {
             "status": status,
             "updated_ros_time_sec": round(self._current_ros_time_sec(), 3),
+            # ★ 2026-08-02: 이 회차에 이 로봇이 **어느 주문을 맡았는지** 기록한다.
+            # 배정은 고정이 아니다 — order_status.json 파일락으로 먼저 잡는 쪽이
+            # 첫 주문을 가져가므로 회차마다 바뀔 수 있다. 이 값이 없으면 30회를 돌린 뒤
+            # "AMR1 평균 198초"가 B 라인인지 H 라인인지 섞인 건지 알 수 없다. 두 라인은
+            # pre_dock 거리부터 다르다(B 9.4 m / H 14.6 m). order_status.json 은 마지막
+            # 상태만 남아 사후 복원도 불가능하다.
+            "robot_namespace": self.robot_namespace,
+            "target_pallet": self.target_pallet,
+            "blocker_pallet": blocker_name_from_target(self.target_pallet),
             "durations": {
                 "digging_time_sec": None if digging_start is None or target_returned_pre_dock_with_load is None else round(target_returned_pre_dock_with_load - digging_start, 3),
                 "relocate_time_sec": None if move_to_relocation_start is None or relocation_placed is None else round(relocation_placed - move_to_relocation_start, 3),
-                "total_time_sec": None if move_start is None or home_arrival is None else round(home_arrival - move_start, 3),
+                # ★ 2026-08-05 사용자 결정: **주 지표를 복귀 포함으로 통일**하고,
+                # v4_2 와 필드 이름을 맞춘다(v4_2 는 코드 수정 없이 그대로 비교 가능).
+                #   total_time_sec            = 미션 시작 → 전원 귀가 완료   (복귀 포함)
+                #   total_processing_time_sec = 미션 시작 → 마지막 배달       (복귀 제외)
+                #   return_time_sec           = 마지막 배달 → 전원 귀가 완료  (복귀만)
+                # 대응: v4_2 의 total_with_return_sec / total_processing_time_sec /
+                #       return_time_sec 과 정의가 1:1 로 같다.
+                # 셋 다 **전역 기준**(marks)이라 두 인스턴스가 같은 값을 쓰고 음수가 없다.
+                "total_time_sec": None if global_move_start is None or mission_end is None else round(mission_end - global_move_start, 3),
+                "total_processing_time_sec": None if global_move_start is None or mission_finish is None else round(mission_finish - global_move_start, 3),
+                "return_time_sec": None if mission_end is None or mission_finish is None else round(mission_end - mission_finish, 3),
                 "amr1_nav2_total_sec": round(amr1_nav2_total, 3),
             },
+            # event_labels 로 명시한 키 + `state_<STATE>`(상태 진입 시각) 전부.
+            # state_* 는 _set_robot_mission_state 훅이 동적으로 추가하므로 고정 목록에
+            # 없다. 예전에는 event_labels 로만 필터링해서, 훅이 기록한 값이 metrics 에는
+            # 들어가도 JSON 에는 하나도 안 실렸다(실측: state_* 기록 0개). render_kpi 의
+            # SEGMENTS 가 이 키들을 읽으므로 간트가 통째로 비었다.
             "events": {
-                key: (None if metrics.get(key) is None else round(metrics.get(key), 3))
-                for key in event_labels
+                **{
+                    key: (None if metrics.get(key) is None else round(metrics.get(key), 3))
+                    for key in event_labels
+                },
+                **{
+                    key: round(value, 3)
+                    for key, value in sorted(metrics.items())
+                    if key.startswith("state_") and isinstance(value, (int, float))
+                },
             },
         }
 
         try:
-            self._append_result_duration_logs_if_ready(metrics)
+            self._append_result_duration_logs_if_ready(
+                metrics, global_move_start, mission_finish
+            )
             os.makedirs(self.result_dir, exist_ok=True)
             markdown_path = os.path.join(self.result_dir, "latest_result.md")
             json_path = os.path.join(self.result_dir, "latest_result.json")
@@ -1382,6 +1827,51 @@ class CapstoneTaskPlanner(Node):
         mission_blocker = self._mission_state.get("blocker")
         return mission_blocker is not None and blocker.name == mission_blocker.name
 
+    def _on_experiment_abort(self, msg) -> None:
+        """러너가 회차를 끊는다고 알려왔다 — 다음 trial_seq 까지 완전히 손을 뗀다.
+
+        타임아웃·발산으로 끝나는 비정상 종료 경로를 담당한다. 전량 배달로 정상 종료한
+        경우는 _experiment_finish_step 이 이미 0 속도를 물리고 있다.
+        """
+        if not bool(msg.data) or self._motion_inhibited:
+            return
+        self.get_logger().warning(
+            "Experiment abort received — halting all motion until the next trial_seq."
+        )
+        self._motion_inhibited = True
+        self._halt_all_motion("experiment abort")
+
+    def _halt_all_motion(self, reason: str) -> None:
+        """Nav2 goal 과 수동 도킹 상태머신을 **양쪽 다** 끊고 0 속도를 낸다.
+
+        한쪽만 끊으면 소용이 없다 — Nav2 만 취소하면 _docking_step 이 계속 cmd_vel 을
+        내보내고, 도킹만 지우면 Nav2 가 계속 주행한다. 상태머신을 폐기까지 하는 이유는
+        텔레포트 후 옛 phase 가 되살아나 홈에서 주행하는 것을 막기 위해서다.
+
+        이 인스턴스가 담당하는 네임스페이스에만 적용한다(One_AMR 은 로봇당 플래너 1개).
+        """
+        for namespace, context in list(self._active_nav_context_by_namespace.items()):
+            goal_handle = (context or {}).get("goal_handle")
+            if goal_handle is None:
+                continue
+            try:
+                goal_handle.cancel_goal_async()
+            except Exception as exc:  # noqa: BLE001
+                self.get_logger().warning(
+                    "Failed to cancel the Nav2 goal for %s while halting: %s"
+                    % (namespace, exc)
+                )
+        self._active_nav_context_by_namespace = {}
+        self._docking_state = None
+        self._manual_control_namespaces = set()
+        self._pending_dispatch = None
+        for namespace in self._active_namespaces:
+            self._publish_stop(namespace)
+        self.get_logger().warning(
+            "All motion halted (%s): Nav2 goals cancelled and the manual docking state "
+            "machine discarded." % reason
+        )
+
     def _on_trial_seq(self, msg) -> None:
         """Phase 4: coordinator 가 다음 회차 seq 를 발행하면 미션을 초기화하고 재plan.
         teleport·초기측위는 coordinator/브리지가 먼저 끝낸 상태여야 한다."""
@@ -1392,16 +1882,167 @@ class CapstoneTaskPlanner(Node):
         self.get_logger().info(
             "Experiment trial %d: resetting mission state and re-planning." % seq
         )
+        # abort 를 놓쳤거나 취소가 늦은 경우에 대비해 여기서도 한 번 더 끊는다 —
+        # 텔레포트는 이미 끝난 시점이라 옛 명령이 살아 있으면 홈에서 주행한다.
+        self._halt_all_motion("trial %d start" % seq)
         self._planning_started = False
         self._mission_state = None
         self._docking_state = None
         self._manual_control_namespaces = set()
+        # 주행 차단 해제 — 여기가 유일한 해제 지점이다(abort 로 걸린 것을 푼다).
+        self._motion_inhibited = False
         # AMCL 재측위를 다시 기다리도록 카운트 초기화(teleport 후 새 위치 수렴 대기).
         self._amcl_message_counts = {}
         self._amcl_first_msg_times = {}
+        self._amcl_covariance_by_namespace = {}
+        # 발산 가드 해제 — 새 회차는 깨끗하게 시작한다.
+        self._amcl_last_valid_time = {}
+        self._amcl_reject_count = {}
+        self._amcl_guard_tripped = {}
+        self._guard_trip_reason = {}
+        self._lift_nan_since = {}
+        self._lift_stall_tripped = {}
+        self._nav_stuck_tripped = {}
+        self._experiment_finished_seq = None
+        # 귀가 추적도 회차마다 초기화한다. 안 하면 1회차의 완료 사실이 남아 2회차가
+        # 귀가도 하기 전에 종료 게이트를 통과한다.
+        self._home_local_done_sec = None
+        self._home_marked_seq = None
+        self._home_goal_retries = 0
+        self._home_close_since = None
+        # 재시도 카운터도 회차마다 비운다. 안 하면 1회차에서 소진된 스테이지가
+        # 2회차에서는 한 번도 재시도 못 하고 곧바로 포기한다.
+        self._nav_goal_retries = {}
+        for timer in self._nav_retry_timers.values():
+            timer.cancel()
+        self._nav_retry_timers = {}
+        # 회차마다 주문 큐를 다시 예약한다. runner 가 리셋 시 order_status.json /
+        # experiment_marks.json 을 지우므로 여기서 all-idle 로 재생성되고, 1회차와 같은
+        # 거리기반 배정을 다시 받는다.
+        self._bootstrap_order_assignment("trial %d" % seq)
         # 최초 plan 후 취소됐던 AMCL 대기 타이머를 재생성 → 재측위 후 _try_start_planning.
         if self._amcl_wait_timer is None:
             self._amcl_wait_timer = self.create_timer(1.0, self._try_start_planning)
+
+    # === 회차 종료: 마지막 팔레트가 PackingStation 에서 사라진 시점 ===
+    def _experiment_finish_step(self) -> None:
+        """다른 인스턴스가 마지막 주문을 배달했는지 폴링한다.
+
+        _coordination_step 은 _mission_state 가 None 이면 즉시 return 하므로 idle 이거나
+        이미 귀가 중인 인스턴스를 커버하지 못한다. 그래서 별도 타이머로 공유 마크를 본다.
+        """
+        try:
+            if not self._order_list:
+                return
+            if self._experiment_finished_seq == self._current_trial_seq:
+                # 회차가 끝난 뒤 다음 trial_seq 가 올 때까지 0 속도를 계속 물린다.
+                # Nav2 forward 를 막아 둔 상태라 아무도 cmd_vel 을 쓰지 않으면 컨트롤러가
+                # 직전 명령을 유지할 수 있다(teleport 후 폭주의 원인).
+                for namespace in self._active_namespaces:
+                    self._publish_stop(namespace)
+                return
+            # 아직 이번 회차를 시작도 안 했으면(AMCL 대기 중) 판단하지 않는다. 주문이
+            # 배정되지 않은 idle 인스턴스도 _try_start_planning 에서 이 플래그를 세우므로
+            # 여기서 막히지 않는다.
+            if not self._planning_started:
+                return
+            marks = self._read_experiment_marks()
+            if not marks.get("all_delivered"):
+                return
+            # 이전 세션/회차가 남긴 마크로 회차가 즉시 끝나는 것을 막는다.
+            if marks.get("trial_seq") != self._current_trial_seq:
+                return
+            # ★ 2026-08-04: 전량 배달만으로는 끝내지 않는다 — 명부의 모든 인스턴스가
+            # 귀가를 마쳐야 한다. 게이트가 닫혀 있는 동안에는 **_publish_stop 을 걸지
+            # 않고** 그냥 return 해야 한다(귀가 주행을 방해하면 안 된다).
+            if not self._home_gate_open(marks):
+                # 로컬은 귀가했는데 marks 쓰기가 실패했을 수 있다 → 매 틱 재시도.
+                self._reassert_home_done(marks)
+                if not self._home_gate_timed_out(marks):
+                    return
+                missing = [
+                    ns
+                    for ns in marks.get("home_roster", [])
+                    if ns not in (marks.get("home_done") or {})
+                ]
+                self.get_logger().warning(
+                    "Home return timed out after %.0fs (still waiting on %s). "
+                    "Finishing the trial anyway — all pallets were delivered."
+                    % (self.home_return_timeout_sec, ", ".join(missing) or "?")
+                )
+                self._finish_experiment_trial(
+                    "home return timed out; all pallets were already delivered"
+                )
+                return
+            self._finish_experiment_trial(
+                "all pallets delivered and every robot returned home"
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warning("Experiment finish step failed: %s" % exc)
+
+    def _finish_experiment_trial(self, reason: str) -> None:
+        """이 인스턴스의 회차를 끝낸다.
+
+        ★ 2026-08-04: 호출 조건이 바뀌었다. 예전에는 '마지막 팔레트가 사라진 즉시'
+        였지만 지금은 **전량 배달 + 명부의 모든 로봇이 귀가 완료**(또는
+        home_return_timeout_sec 초과) 이후에만 불린다. 그래도 goal 취소·정지는 그대로
+        필요하다 — 타임아웃으로 들어온 경우 아직 주행 중인 로봇이 있고, 그대로 두면
+        러너의 teleport 후에도 옛 goal 로 계속 달린다.
+        """
+        if self._experiment_finished_seq == self._current_trial_seq:
+            return
+        self._experiment_finished_seq = self._current_trial_seq
+
+        # 수동 도킹 루프(_docking_timer, 0.05s)가 다시 cmd_vel 을 쏘지 않게 비운다.
+        self._docking_state = None
+        self._pending_dispatch = None
+
+        for namespace in self._active_namespaces:
+            active_context = self._active_nav_context_by_namespace.get(namespace)
+            if active_context is not None:
+                goal_handle = active_context.get("goal_handle")
+                if goal_handle is not None:
+                    goal_handle.cancel_goal_async()
+                    # 취소 결과가 나중에 도착해도 _handle_nav_result 가 무시하게 한다.
+                    active_context["planner_manual_handoff"] = True
+            # cancel 은 비동기라 그 사이 Nav2 가 보낸 속도가 흘러들 수 있다. forward 를
+            # 막고(수동 제어로 표시) 0 속도를 직접 물려 확실히 세운다.
+            self._manual_control_namespaces.add(namespace)
+            self._publish_stop(namespace)
+
+        # 주문 수 < 로봇 수라 idle 이었던 인스턴스는 _mission_state 가 None 이라
+        # _write_result_report 가 곧바로 return 한다 → 러너가 이 로봇을 영원히 기다린다.
+        # 최소 스텁을 만들어 결과 리포트를 쓸 수 있게 한다.
+        if self._mission_state is None:
+            self._mission_state = {
+                "robot_states": {},
+                "result_metrics": self._build_result_metrics(),
+            }
+
+        # 두 인스턴스가 같은 값을 쓰도록 전역 마크의 시각을 그대로 쓴다(_record_result_event
+        # 는 항상 '지금'을 찍으므로 로봇마다 몇십 ms 씩 어긋난다).
+        metrics = self._mission_state.setdefault(
+            "result_metrics",
+            self._build_result_metrics(),
+        )
+        if metrics.get("final_delivery_time") is None:
+            delivery_sec = self._read_experiment_marks().get("last_delivery_sec")
+            metrics["final_delivery_time"] = (
+                self._current_ros_time_sec() if delivery_sec is None else delivery_sec
+            )
+            self._append_result_log(
+                "INFO",
+                "Result metric recorded: final_delivery_time at %.3f (%s)"
+                % (metrics["final_delivery_time"], reason),
+            )
+        for namespace in self._active_namespaces:
+            self._log_robot_info(namespace, "Experiment trial finished: %s" % reason)
+            self._set_robot_mission_state(namespace, "COMPLETED", reason)
+        # 자기 몫 주문을 먼저 끝내고 이미 귀가해 COMPLETED 이던 로봇은 위 호출이
+        # (previous_state == state) 로 조기 return 해 리포트를 다시 쓰지 않는다. 그러면
+        # total_time_sec 이 그 로봇의 홈 도착 기준으로 남아 회차 정의와 어긋나므로
+        # 여기서 한 번 더 강제로 기록한다.
+        self._write_result_report()
 
     # === Phase 2: 멀티오더 공유 큐 (order_status.json, fcntl 파일락) ===
     def _init_order_status(self) -> None:
@@ -1454,6 +2095,10 @@ class CapstoneTaskPlanner(Node):
                     handle.seek(0)
                     handle.truncate()
                     json.dump(status, handle)
+                    # 락 해제 전 flush 필수 — 사유는 _update_experiment_marks 주석 참고.
+                    # 여기서 유실되면 두 로봇이 같은 주문을 예약한다.
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 fcntl.flock(handle, fcntl.LOCK_UN)
                 return chosen
         except FileNotFoundError:
@@ -1462,11 +2107,83 @@ class CapstoneTaskPlanner(Node):
             self.get_logger().warning("Failed to reserve next order: %s" % exc)
             return None
 
+    def _compute_my_assigned_order(self):
+        """거리-그리디 배정으로 이 인스턴스 로봇(robot_namespace)에 배정된 주문을 반환.
+
+        order_list 순서로 각 주문을 '남은 로봇 중 blocker 에 가장 가까운 로봇'에 배정하며
+        그 로봇을 소진한다. 모든 인스턴스가 동일한 전체 로봇 초기좌표(_all_robots)로 같은
+        계산을 하므로 결정적 → 락 레이스 없이 정확히 한 대만 각 주문을 가져간다. 이 로봇에
+        배정된 주문이 없으면(로봇 수 > 주문 수) None.
+        """
+        if not self._order_list:
+            return None
+        if not self.robot_namespace or len(self._all_robots) <= 1:
+            return self._order_list[0]
+        remaining = {
+            name: robot
+            for name, robot in self._all_robots.items()
+            if NAV2_NAMESPACE_BY_ROBOT.get(name)
+        }
+        for target in self._order_list:
+            if not remaining:
+                break
+            blocker_name = blocker_name_from_target(target)
+            blocker = self.pallets.get(blocker_name) if blocker_name else None
+            if blocker is None:
+                continue
+            closest_robot, _ = select_closest_robot(remaining, blocker.pose)
+            closest_ns = NAV2_NAMESPACE_BY_ROBOT.get(closest_robot.name)
+            if closest_ns == self.robot_namespace:
+                return target
+            remaining.pop(closest_robot.name, None)
+        return None
+
+    def _reserve_assigned_order(self):
+        """거리-그리디 배정으로 이 로봇에 배정된 주문을 원자적으로 예약. 배정 없음/이미
+        예약됨이면 None. 단일 인스턴스(robot_namespace 없음)면 first-come 폴백."""
+        if not self.robot_namespace or len(self._all_robots) <= 1:
+            return self._reserve_next_order()
+        my_target = self._compute_my_assigned_order()
+        if my_target is None:
+            return None
+        return self._reserve_specific_order(my_target)
+
+    def _reserve_specific_order(self, target):
+        """지정 주문을 원자적으로 예약(idle 일 때만, fcntl 파일락). 성공 시 target, 아니면 None."""
+        if not self._order_list:
+            return None
+        try:
+            with open(self.order_status_file, "r+", encoding="utf-8") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                try:
+                    status = json.load(handle)
+                except (json.JSONDecodeError, ValueError):
+                    status = {}
+                entry = status.get(target)
+                reserved = None
+                if entry is None or entry.get("status") == "idle":
+                    status[target] = {
+                        "status": "reserved",
+                        "owner": self.robot_namespace,
+                    }
+                    handle.seek(0)
+                    handle.truncate()
+                    json.dump(status, handle)
+                    # 락 해제 전 flush 필수 — 사유는 _update_experiment_marks 주석 참고.
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    reserved = target
+                fcntl.flock(handle, fcntl.LOCK_UN)
+                return reserved
+        except FileNotFoundError:
+            return None
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warning("Failed to reserve assigned order: %s" % exc)
+            return None
+
     def _is_closest_robot_for(self, target_name) -> bool:
-        """이 인스턴스의 로봇이 주문(blocker)에 가장 가까운 로봇인지. 주문 1개 거리기반
-        배정에 사용. 독립 2대 모드가 아니거나(단일 인스턴스) 정보 부족이면 True(예약 시도).
-        두 인스턴스가 동일한 전체 로봇 초기좌표를 보므로 판정이 결정적 → 정확히 한 대만
-        가까운 로봇으로 예약한다."""
+        """이 인스턴스의 로봇이 주문(blocker)에 가장 가까운 로봇인지. 독립 2대 모드가
+        아니거나(단일 인스턴스) 정보 부족이면 True(예약 시도)."""
         if not self.robot_namespace or len(self._all_robots) <= 1:
             return True
         blocker_name = blocker_name_from_target(target_name)
@@ -1495,11 +2212,530 @@ class CapstoneTaskPlanner(Node):
                 handle.seek(0)
                 handle.truncate()
                 json.dump(status, handle)
+                # 락 해제 전 flush 필수 — 사유는 _update_experiment_marks 주석 참고.
+                handle.flush()
+                os.fsync(handle.fileno())
                 fcntl.flock(handle, fcntl.LOCK_UN)
         except FileNotFoundError:
             pass
         except Exception as exc:  # noqa: BLE001
             self.get_logger().warning("Failed to mark order status: %s" % exc)
+
+    # === 회차 전역 마크 (experiment_marks.json, fcntl 파일락) ===
+    # 두 플래너 인스턴스는 별도 프로세스라 "첫 AMR 이 움직인 시각"과 "마지막 팔레트가
+    # PackingStation 에서 사라진 시각"을 서로 알 수 없다. order_status.json 과 동일한
+    # 파일락 IPC 로 이 두 시각 + 배달 카운트를 공유한다.
+    def _init_experiment_marks(self) -> None:
+        """없으면 O_EXCL 로 원자 생성(두 인스턴스가 동시에 떠도 하나만 생성)."""
+        if not self._order_list:
+            return
+        directory = os.path.dirname(self.experiment_marks_file)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        try:
+            fd = os.open(
+                self.experiment_marks_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY
+            )
+        except FileExistsError:
+            return  # 다른 인스턴스가 이미 초기화함
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "trial_seq": self._current_trial_seq,
+                        "first_move_start_sec": None,
+                        "last_delivery_sec": None,
+                        "delivered_count": 0,
+                        "order_total": len(self._order_list),
+                        "all_delivered": False,
+                    },
+                    handle,
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warning("Failed to init experiment marks: %s" % exc)
+
+    def _read_experiment_marks(self) -> dict:
+        try:
+            with open(self.experiment_marks_file, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _update_experiment_marks(self, mutate) -> dict:
+        """파일락을 잡고 mutate(marks) 로 갱신 후 저장. 갱신된 dict 를 반환."""
+        try:
+            with open(self.experiment_marks_file, "r+", encoding="utf-8") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                try:
+                    try:
+                        marks = json.load(handle)
+                    except (json.JSONDecodeError, ValueError):
+                        marks = {}
+                    if not isinstance(marks, dict):
+                        marks = {}
+                    mutate(marks)
+                    handle.seek(0)
+                    handle.truncate()
+                    json.dump(marks, handle)
+                    # ★ 락을 풀기 전에 반드시 flush 한다. json.dump 는 파이썬 버퍼에만
+                    # 쓰고, with 블록이 파일을 닫을 때(=락 해제 이후) 비로소 디스크로
+                    # 내려간다. flush 없이 풀면 다른 인스턴스가 락을 잡고 **옛 내용**을
+                    # 읽어 갱신이 통째로 유실된다(read-modify-write 손실).
+                    # 실측: 동시 선점 200회 중 1회, 두 로봇이 같은 복귀 슬롯을 잡았다.
+                    # delivered_count 도 같은 경로라 배달 카운트가 새면 회차가 안 끝난다.
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                finally:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+                return marks
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warning("Failed to update experiment marks: %s" % exc)
+            return {}
+
+    def _home_slot_priority(self):
+        """복귀 주차 슬롯을 '안쪽 먼저' 순서로 반환한다. [(x, y, z), ...]
+
+        안쪽 = y 가 작은 쪽(지도 아래쪽). Map01 의 두 초기위치는 (7,-8)/(7,-10) 이고,
+        (7,-10) 이 지도 아래 경계에 2.15 m 로 더 가깝다(= 나중에 들어가기 불리한 자리).
+        먼저 복귀 가능해진 AMR 이 이 안쪽 자리를 가져가고, 나중 AMR 이 바깥쪽을 쓴다.
+
+        두 플래너 인스턴스는 별도 프로세스지만 같은 robot_structure 파일을 읽으므로
+        이 목록은 양쪽에서 동일하게 계산된다(선점 결과만 marks 로 공유하면 된다).
+
+        ★ 2026-08-04: `self.robots` 가 아니라 `self._all_robots` 를 쓴다. `self.robots`
+        는 robot_namespace 가 지정된 2인스턴스 모드에서 **자기 로봇 1대로 축소**되므로
+        (__init__ 의 필터), 여기서 쓰면 slots 길이가 1 이 되어 _claim_home_pose 의
+        `len(slots) < 2` 가드에 항상 걸린다. 그 결과 선착순 배정이 통째로 죽고 모두
+        자기 초기위치로만 귀가했다(실측: trial_*.json 24 회차 전부 home_claims 없음).
+        _compute_my_assigned_order 가 거리배정에 _all_robots 를 쓰는 것과 같은 이유다.
+        """
+        slots = [
+            (robot.pose.x, robot.pose.y, robot.pose.z)
+            for _, robot in sorted(self._all_robots.items())
+        ]
+        slots.sort(key=lambda p: p[1])   # y 오름차순 = 안쪽 먼저
+        return slots
+
+    def _claim_home_pose(self, namespace: str, fallback, prefer=None):
+        """복귀 슬롯을 선착순으로 선점한다. 이미 선점했으면 그 자리를 그대로 돌려준다.
+
+        두 인스턴스가 동시에 귀가를 시작해도 fcntl 락 안에서 배정되므로 같은 자리를
+        두 대가 잡는 일은 없다. 슬롯을 못 잡으면(로봇이 1대뿐이거나 marks 파일이
+        없는 단독 실행) 자기 초기위치(fallback)로 돌아간다.
+        회차 리셋 때 runner 가 experiment_marks.json 을 지우므로 배정도 함께 초기화된다.
+
+        prefer 를 주면 그 자리를 **우선** 시도한다(없으면 선착순 순서 그대로).
+        주문을 못 받아 idle 인 인스턴스가 자기가 서 있는 자리를 그대로 잡는 데 쓴다 —
+        기본 순서(y 오름차순)를 그대로 쓰면 idle 로봇이 (7,−10) 을 선점해 버려서,
+        일하던 로봇이 **idle 로봇이 서 있는 자리**로 배정되어 그대로 들이받는다.
+        """
+        slots = self._home_slot_priority()
+        if len(slots) < 2:
+            return fallback
+
+        def same_slot(a, b) -> bool:
+            # robot_structure 파싱값과 JSON round-trip 값을 비교하므로 허용오차를 둔다.
+            return abs(a[0] - b[0]) < 1e-6 and abs(a[1] - b[1]) < 1e-6
+
+        order = slots
+        if prefer is not None:
+            preferred = (prefer.x, prefer.y, prefer.z)
+            order = [s for s in slots if same_slot(s, preferred)] + [
+                s for s in slots if not same_slot(s, preferred)
+            ]
+
+        seq = self._current_trial_seq
+
+        def mutate(marks):
+            # 러너가 marks 를 지운 직후 다른 인스턴스가 **새 회차용으로** 재생성한
+            # 파일일 수 있다. 그런 파일에 옛 회차의 선점을 섞지 않는다.
+            if marks.get("trial_seq") != seq:
+                return
+            claims = marks.get("home_claims")
+            if not isinstance(claims, dict):
+                claims = {}
+            if namespace not in claims:
+                taken = [
+                    tuple(v)
+                    for v in claims.values()
+                    if isinstance(v, (list, tuple)) and len(v) == 3
+                ]
+                for slot in order:
+                    if not any(same_slot(slot, t) for t in taken):
+                        claims[namespace] = list(slot)
+                        break
+            marks["home_claims"] = claims
+
+        marks = self._update_experiment_marks(mutate)
+        claimed = None
+        if isinstance(marks, dict):
+            claims = marks.get("home_claims")
+            if isinstance(claims, dict):
+                claimed = claims.get(namespace)
+        if not (isinstance(claimed, (list, tuple)) and len(claimed) == 3):
+            self._log_robot_warning(
+                namespace,
+                "Could not claim a return slot from experiment marks; falling back to "
+                "this robot's own initial position (%.3f, %.3f)."
+                % (fallback.x, fallback.y),
+            )
+            return fallback
+        return Pose3D(float(claimed[0]), float(claimed[1]), float(claimed[2]))
+
+    # === 배달지(PackingStation) 선착순 선점 ===
+    #
+    # 귀가 슬롯과 같은 규칙을 배달지에 그대로 적용한다. 예전에는 launch 의
+    # packing_by_namespace 로 로봇마다 배달지를 **정적 고정**했는데, 그러면 도착
+    # 순서를 무시하게 되어 교착이 난다: 두 스테이션은 x 가 같고(−9.057) y 만 4.11 m
+    # 차이인데, 모든 팔레트 라인이 y ≥ −2.35 로 두 스테이션보다 북쪽이라 로봇은 항상
+    # 북쪽에서 서쪽 벽을 따라 내려온다. 즉 **남쪽 _01 로 가려면 북쪽 _02 앞을 반드시
+    # 지나야 한다**. _02 에 상대가 이미 서 있으면 _01 행 로봇이 막힌다.
+    # 선착순 + 안쪽 우선이면 먼저 가는 로봇이 안쪽까지 들어가고 나중 로봇이 바깥에
+    # 멈추므로, 뒤 로봇이 앞 로봇을 지나칠 일이 없다.
+    #
+    # 귀가와 다른 점은 **해제가 있다**는 것이다. 멀티오더에서 한 로봇이 여러 번
+    # 배달하러 가므로, 배달을 마치고 스테이션을 물리적으로 벗어나면 선점을 풀어
+    # 다음 배달 때 새로 잡게 한다(_check_packing_release).
+
+    def _packing_slot_priority(self):
+        """배달지 후보를 '안쪽 먼저' 순서로 반환한다. [(x, y, z), ...]
+
+        안쪽 = y 가 작은 쪽. Map01 은 PackingStation_01 (−9.057, −11.017) 이 지도
+        아래 경계에 1.16 m 로 더 가까운 안쪽이고, _02 (−9.057, −6.909) 가 바깥이다.
+        _home_slot_priority 와 동일한 정렬 규칙이다.
+
+        후보가 2개 미만이면 빈 리스트를 준다 → 호출부가 기존 단일 스테이션 경로
+        (_compute_packing_station_pose)로 그대로 떨어진다.
+        """
+        prims = load_named_prims_by_prefix(
+            self.prim_structure_file, self.packing_station_prim_prefix
+        )
+        if len(prims) < 2:
+            return []
+        slots = [(pose.x, pose.y, pose.z) for _, pose in sorted(prims.items())]
+        slots.sort(key=lambda p: p[1])   # y 오름차순 = 안쪽 먼저
+        return slots
+
+    def _packing_station_label(self, pose) -> str:
+        """좌표에 해당하는 배달지 prim 이름. 로그로 배정을 확인하려고 쓴다."""
+        prims = load_named_prims_by_prefix(
+            self.prim_structure_file, self.packing_station_prim_prefix
+        )
+        for prim_path, prim_pose in sorted(prims.items()):
+            if (
+                abs(prim_pose.x - pose.x) < 1e-6
+                and abs(prim_pose.y - pose.y) < 1e-6
+            ):
+                return prim_path
+        return "configured coordinates"
+
+    def _claim_packing_station(self, namespace: str, fallback):
+        """배달지를 선착순으로 선점한다. 이미 선점 중이면 그 자리를 그대로 돌려준다.
+
+        _claim_home_pose 와 같은 구조 — fcntl 락 안에서 marks["packing_claims"] 를
+        갱신하므로 두 인스턴스가 같은 자리를 잡는 일은 없다. 후보가 1개뿐이거나
+        선점에 실패하면 fallback(= _compute_packing_station_pose 결과)을 쓴다.
+        """
+        slots = self._packing_slot_priority()
+        if len(slots) < 2:
+            return fallback
+
+        def same_slot(a, b) -> bool:
+            # prim_structure 파싱값과 JSON round-trip 값을 비교하므로 허용오차를 둔다.
+            return abs(a[0] - b[0]) < 1e-6 and abs(a[1] - b[1]) < 1e-6
+
+        seq = self._current_trial_seq
+
+        def mutate(marks):
+            # 러너가 marks 를 지운 직후 다른 인스턴스가 새 회차용으로 재생성한 파일일
+            # 수 있다. 그런 파일에 옛 회차의 선점을 섞지 않는다.
+            if marks.get("trial_seq") != seq:
+                return
+            claims = marks.get("packing_claims")
+            if not isinstance(claims, dict):
+                claims = {}
+            if namespace not in claims:
+                taken = [
+                    tuple(v)
+                    for key, v in claims.items()
+                    if key != namespace
+                    and isinstance(v, (list, tuple))
+                    and len(v) == 3
+                ]
+                for slot in slots:
+                    if not any(same_slot(slot, t) for t in taken):
+                        claims[namespace] = list(slot)
+                        break
+            marks["packing_claims"] = claims
+
+        marks = self._update_experiment_marks(mutate)
+        claimed = None
+        if isinstance(marks, dict):
+            claims = marks.get("packing_claims")
+            if isinstance(claims, dict):
+                claimed = claims.get(namespace)
+        if not (isinstance(claimed, (list, tuple)) and len(claimed) == 3):
+            self._log_robot_warning(
+                namespace,
+                "Could not claim a PackingStation from experiment marks; falling back "
+                "to the configured station (%.3f, %.3f)." % (fallback.x, fallback.y),
+            )
+            return fallback
+        return Pose3D(float(claimed[0]), float(claimed[1]), float(claimed[2]))
+
+    def _release_packing_station(self, namespace: str) -> None:
+        """배달지 선점을 푼다. 멱등(이미 없으면 아무것도 안 함)."""
+
+        def mutate(marks):
+            claims = marks.get("packing_claims")
+            if isinstance(claims, dict) and namespace in claims:
+                claims.pop(namespace, None)
+                marks["packing_claims"] = claims
+
+        self._update_experiment_marks(mutate)
+
+    def _check_packing_release(self) -> None:
+        """배달지에서 충분히 벗어났으면 선점을 푼다. _coordination_step 이 매 틱 호출.
+
+        180° 회전이 끝난 **직후**에 풀면 안 된다 — 그 시점 로봇은 아직 스테이션 위에
+        서 있어서, 상대가 곧바로 진입하면 그대로 들이받는다. 그래서 귀가 도착 판정
+        (_check_home_arrival_fallback)과 같은 방식으로 AMCL 거리를 보고, 실제로
+        packing_release_distance_m 이상 떨어진 뒤에 푼다.
+        """
+        namespace = self.robot_namespace
+        if not namespace:
+            return
+        claims = self._read_experiment_marks().get("packing_claims")
+        if not isinstance(claims, dict):
+            return
+        claimed = claims.get(namespace)
+        if not (isinstance(claimed, (list, tuple)) and len(claimed) == 3):
+            return
+        pose = self._latest_amcl_pose_by_namespace.get(namespace)
+        if pose is None:
+            return
+        # 아직 배달하러 가는 중이면 당연히 멀리 있다. MOVING_TO_PACKING 과 packing
+        # 후처리 상태에서는 절대 풀지 않는다.
+        state = self._get_robot_mission_state(namespace)
+        if state in (
+            "MOVING_TO_PACKING",
+            "PACKING_FINALIZING",
+            "PACKING_LIFTDOWN",
+            "PACKING_TURN_180",
+        ):
+            return
+        distance = math.hypot(pose[0] - float(claimed[0]), pose[1] - float(claimed[1]))
+        if distance < self.packing_release_distance_m:
+            return
+        self._release_packing_station(namespace)
+        self._log_robot_info(
+            namespace,
+            "Released the claimed PackingStation (%.3f, %.3f) after moving %.2f m away "
+            "(>= %.2f m). It is free for the other AMR now."
+            % (
+                float(claimed[0]),
+                float(claimed[1]),
+                distance,
+                self.packing_release_distance_m,
+            ),
+        )
+
+    # === 귀가 완료 공유 (experiment_marks: home_roster / home_done) ===
+    #
+    # 회차 종료가 '전량 배달' 에서 '전량 배달 + 전원 귀가' 로 바뀌면서, 한 인스턴스가
+    # 상대의 귀가 여부를 알아야 한다. 플래너는 상대의 토픽을 구독하지 않으므로
+    # (자기 namespace 만 구독) 기존 marks 파일락 IPC 를 그대로 쓴다.
+    #   home_roster: ["iw_hub_ros", ...]  이번 회차에 실제로 뜬 인스턴스 명부
+    #   home_done:   {ns: {"sec": float, "reason": str}}  귀가(또는 idle 확정) 기록
+    # roster 를 쓰는 이유: len(_all_robots) 로 판정하면 인스턴스가 1개만 뜬 단독 실행에서
+    # 게이트가 영원히 안 열린다. roster 는 '실제로 존재하는 인스턴스' 만 담는다.
+
+    def _register_home_roster(self) -> None:
+        """이번 회차 명부에 자기 namespace 를 올린다. 회차마다 bootstrap 에서 호출."""
+        namespace = self.robot_namespace
+        if not namespace:
+            return   # 단독(비네임스페이스) 실행 — 게이트를 쓰지 않는다.
+        seq = self._current_trial_seq
+
+        def mutate(marks):
+            if marks.get("trial_seq") != seq:
+                return
+            roster = marks.get("home_roster")
+            if not isinstance(roster, list):
+                roster = []
+            if namespace not in roster:
+                roster.append(namespace)
+            marks["home_roster"] = roster
+
+        self._update_experiment_marks(mutate)
+
+    def _mark_home_done(self, reason: str) -> None:
+        """이 인스턴스의 귀가 완료를 공유 마크에 남긴다(멱등).
+
+        먼저 로컬 사실을 세워 두고 marks 쓰기를 시도한다. 쓰기가 실패해도(러너가
+        파일을 지운 창) _reassert_home_done 이 매 틱 다시 시도한다.
+        """
+        namespace = self.robot_namespace
+        if not namespace:
+            return
+        if self._home_local_done_sec is None:
+            self._home_local_done_sec = self._current_ros_time_sec()
+            self._log_robot_info(
+                namespace, "Home return recorded (%s)." % reason
+            )
+        seq = self._current_trial_seq
+        done_sec = self._home_local_done_sec
+
+        def mutate(marks):
+            if marks.get("trial_seq") != seq:
+                return
+            done = marks.get("home_done")
+            if not isinstance(done, dict):
+                done = {}
+            if namespace not in done:   # 멱등 — 먼저 쓴 값을 덮지 않는다.
+                done[namespace] = {"sec": round(done_sec, 3), "reason": reason}
+            marks["home_done"] = done
+
+        marks = self._update_experiment_marks(mutate)
+        if isinstance(marks, dict):
+            done = marks.get("home_done")
+            if isinstance(done, dict) and namespace in done:
+                self._home_marked_seq = seq
+
+    def _reassert_home_done(self, marks: dict) -> None:
+        """로컬은 귀가 완료인데 marks 에 안 실렸으면 다시 쓴다.
+
+        러너가 marks 를 지운 직후 창에서 _update_experiment_marks 가 FileNotFoundError
+        로 조용히 실패하는 경로를 덮는다. 멱등이라 매 틱 불려도 안전하다.
+        """
+        if self._home_local_done_sec is None:
+            return
+        if self._home_marked_seq == self._current_trial_seq:
+            return
+        done = marks.get("home_done")
+        if isinstance(done, dict) and self.robot_namespace in done:
+            self._home_marked_seq = self._current_trial_seq
+            return
+        self._mark_home_done("re-assert after a failed marks write")
+
+    def _home_gate_open(self, marks: dict) -> bool:
+        """회차를 끝내도 되는가 = 명부의 모든 인스턴스가 귀가를 마쳤는가.
+
+        roster 가 비어 있으면(단독 실행/네임스페이스 없음) 게이트를 쓰지 않는다 —
+        기존 동작(전량 배달 즉시 종료)으로 되돌아간다.
+        """
+        roster = marks.get("home_roster")
+        if not isinstance(roster, list) or not roster:
+            return True
+        done = marks.get("home_done")
+        if not isinstance(done, dict):
+            done = {}
+        return all(ns in done for ns in roster)
+
+    def _home_gate_timed_out(self, marks: dict) -> bool:
+        """귀가 대기 상한을 넘었는가. 기준은 marks 의 마지막 배달 시각.
+
+        두 인스턴스가 **같은 기준값**을 읽으므로 동시에 같은 판정을 한다. 로컬 now()
+        기준으로 만들면 한쪽만 포기해 다른 쪽이 영원히 기다린다.
+        """
+        if self.home_return_timeout_sec <= 0.0:
+            return False
+        last_delivery = marks.get("last_delivery_sec")
+        if not isinstance(last_delivery, (int, float)):
+            return False
+        return (
+            self._current_ros_time_sec() - float(last_delivery)
+        ) > self.home_return_timeout_sec
+
+    def _check_home_arrival_fallback(self) -> None:
+        """Nav2 결과를 못 받아도 실제로 슬롯에 서 있으면 도착으로 인정한다.
+
+        귀가 도착 판정이 Nav2 액션 결과에만 걸려 있으면, goal 이 ABORT 되거나 결과가
+        유실됐을 때 회차가 타임아웃까지 매달린다. MOVING_HOME 인 동안 선점한 슬롯
+        근처에 home_arrival_settle_sec 동안 머물면 도착으로 처리한다.
+        """
+        namespace = self.robot_namespace
+        if not namespace or self._home_local_done_sec is not None:
+            return
+        if self._get_robot_mission_state(namespace) != "MOVING_HOME":
+            self._home_close_since = None
+            return
+        claims = self._read_experiment_marks().get("home_claims")
+        if not isinstance(claims, dict):
+            return
+        claimed = claims.get(namespace)
+        if not (isinstance(claimed, (list, tuple)) and len(claimed) == 3):
+            return
+        pose = self._latest_amcl_pose_by_namespace.get(namespace)
+        if pose is None:
+            self._home_close_since = None
+            return
+        distance = math.hypot(pose[0] - float(claimed[0]), pose[1] - float(claimed[1]))
+        now = self.get_clock().now()
+        if distance > self.home_arrival_tolerance_m:
+            self._home_close_since = None
+            return
+        if self._home_close_since is None:
+            self._home_close_since = now
+            return
+        if (now - self._home_close_since).nanoseconds / 1e9 < self.home_arrival_settle_sec:
+            return
+        # 도착 확정 — 살아 있는 Nav2 goal 을 정리하고 COMPLETED 로 넘긴다.
+        active_context = self._active_nav_context_by_namespace.get(namespace)
+        if active_context is not None:
+            goal_handle = active_context.get("goal_handle")
+            if goal_handle is not None:
+                goal_handle.cancel_goal_async()
+            # 뒤늦게 오는 CANCELED 결과를 _handle_nav_result 가 무시하게 한다.
+            active_context["planner_manual_handoff"] = True
+        self._publish_stop(namespace)
+        self._log_robot_info(
+            namespace,
+            "Home arrival detected by distance: %.3f m from the claimed slot "
+            "(%.3f, %.3f) held for %.1fs. Treating it as arrived."
+            % (distance, float(claimed[0]), float(claimed[1]), self.home_arrival_settle_sec),
+        )
+        self._record_result_event(
+            "amr1_home_arrival_time", "AMR1 returned to its initial position."
+        )
+        self._set_robot_mission_state(
+            namespace, "COMPLETED", "AMR reached its claimed return slot."
+        )
+        self._mark_home_done("arrived_by_distance")
+
+    def _mark_first_move_start(self, stamp_sec: float) -> None:
+        """전체 시간의 시작점(첫 번째 AMR 이 움직이기 시작한 시각)을 min 갱신."""
+
+        def mutate(marks):
+            current = marks.get("first_move_start_sec")
+            if current is None or stamp_sec < current:
+                marks["first_move_start_sec"] = round(stamp_sec, 3)
+
+        self._update_experiment_marks(mutate)
+
+    def _mark_delivery(self, stamp_sec: float) -> dict:
+        """팔레트 하나가 PackingStation 에서 사라진 시점을 기록. 주문 전체가 배달되면
+        all_delivered 를 세워 두 인스턴스 모두 회차를 종료하게 한다."""
+        total = len(self._order_list)
+
+        def mutate(marks):
+            marks["delivered_count"] = int(marks.get("delivered_count", 0) or 0) + 1
+            current = marks.get("last_delivery_sec")
+            if current is None or stamp_sec > current:
+                marks["last_delivery_sec"] = round(stamp_sec, 3)
+            order_total = int(marks.get("order_total", total) or total)
+            if order_total <= 0:
+                order_total = total
+            marks["order_total"] = order_total
+            if marks["delivered_count"] >= order_total:
+                marks["all_delivered"] = True
+
+        return self._update_experiment_marks(mutate)
 
     def _independent_required_namespaces(self):
         """Namespaces that must be AMCL-ready before an independent mission starts.
@@ -1563,6 +2799,9 @@ class CapstoneTaskPlanner(Node):
             self.get_logger().info(
                 "Multi-order mode: no order reserved for this instance -> staying idle."
             )
+            # 안전망: bootstrap 시점에 marks 파일이 아직 없었으면 귀가 완료 표시가
+            # 유실됐을 수 있다. 멱등이라 이미 표시됐으면 아무 일도 하지 않는다.
+            self._mark_home_done("idle: no order reserved for this instance")
             return
         self.get_logger().info(
             "AMCL localization is ready for all active robots. Starting planner."
@@ -1594,6 +2833,20 @@ class CapstoneTaskPlanner(Node):
                     % (namespace, settled_sec, self.amcl_ready_settle_sec)
                 )
                 continue
+
+            # 수렴 조건: 시간만으로는 부족하다(위 주석 참조). 공분산이 임계 아래로
+            # 내려와야 "자기 위치를 안다"고 볼 수 있다. 값이 아직 없으면 대기.
+            if (self.amcl_ready_max_covariance > 0.0
+                    and settled_sec < self.amcl_ready_covariance_timeout_sec):
+                cov = self._amcl_covariance_by_namespace.get(namespace)
+                if cov is None or cov > self.amcl_ready_max_covariance:
+                    waiting_details.append(
+                        "%s(cov=%s/%.3f)"
+                        % (namespace,
+                           "none" if cov is None else "%.4f" % cov,
+                           self.amcl_ready_max_covariance)
+                    )
+                    continue
 
             ready_namespaces.append(namespace)
 
@@ -1847,7 +3100,122 @@ class CapstoneTaskPlanner(Node):
         self._send_nav_goal(self._pending_dispatch)
         self._pending_dispatch = None
 
+    def _clear_costmaps(self, namespace: str) -> None:
+        """그 로봇의 global/local costmap 을 비운다 (실패해도 조용히 넘어간다).
+
+        전역 costmap 은 rolling_window 가 아니라, 옮겨진 팔레트 자리나 상대 로봇이
+        지나간 자국이 맵에 남는다. raytrace_max_range 밖은 레이트레이스로도 안 지워져
+        재시도가 같은 막힌 맵 위에서 반복된다.
+        """
+        for scope in ("global", "local"):
+            srv = f"/{namespace}/{scope}_costmap/clear_entirely_{scope}_costmap"
+            client = self._clear_costmap_clients.get(srv)
+            if client is None:
+                client = self.create_client(ClearEntireCostmap, srv)
+                self._clear_costmap_clients[srv] = client
+            if not client.service_is_ready():
+                continue
+            client.call_async(ClearEntireCostmap.Request())
+
+    def _maybe_retry_nav_goal(self, context, status) -> bool:
+        """ABORT 된 Nav2 goal 을 costmap 을 비우고 다시 쏜다. 재전송했으면 True.
+
+        ★ 2026-08-10: 예전에는 귀가 goal 만 재시도하고 나머지는 경고만 찍고 방치했다.
+        방치된 로봇은 그 자리에 서 있고, AMCL 은 update_min_d(0.02 m) 미만이면 pose 를
+        발행하지 않으므로 amcl_pose_guard 가 그 침묵을 발산으로 오해한다. 그래서
+        **Nav2 가 길을 못 찾은 회차가 "AMCL diverged" 로 기록**됐다(실측: 트립 5건 중
+        4건이 rejected=0, 즉 이상한 pose 는 하나도 없었다).
+        """
+        # CANCELED 는 플래너가 일부러 끊은 것이다(수동 도킹 전환, 게이트 대기, 안전
+        # 정지). 위쪽에서 대부분 걸러지지만 여기서 한 번 더 막아 의도된 취소를 되살리는
+        # 일이 없게 한다. 재시도 대상은 Nav2 가 스스로 포기한 ABORT 뿐이다.
+        if status != GoalStatus.STATUS_ABORTED:
+            return False
+        if self._motion_inhibited or self.nav_goal_max_retries <= 0:
+            return False
+        namespace = context["namespace"]
+        stage = context.get("stage", "pre_dock")
+        # 귀가는 자체 예산(home_goal_max_retries)과 자체 재전송 경로를 쓴다. 여기서도
+        # 재시도하면 예산이 두 겹으로 쌓이고 amr1_home_sent 플래그 관리가 어긋난다.
+        if stage == "amr1_return_home":
+            return False
+        key = (namespace, stage)
+        used = self._nav_goal_retries.get(key, 0)
+        if used >= self.nav_goal_max_retries:
+            self._log_robot_warning(
+                namespace,
+                "Nav2 goal for %s ABORTed %d time(s) — retry budget exhausted. This robot "
+                "is STUCK (not an AMCL divergence)." % (stage, used),
+            )
+            # ★ 2026-08-10: 예산을 다 쓴 시점에 그 회차는 이미 가망이 없다. 여기서
+            # 접지 않으면 러너의 trial_timeout_sec(2500초 = 42분)을 통째로 기다린다.
+            # 실측(2026-08-10, 주문 7개 3회): 2회차가 packing goal 3회 소진 뒤 42분을
+            # 그냥 흘려보냈다. 20회 실험이면 이것만으로 최악 14시간이다.
+            self._trip_nav_stuck(namespace, stage, used)
+            return False
+        self._nav_goal_retries[key] = used + 1
+        if self.nav_goal_retry_clear_costmap:
+            self._clear_costmaps(namespace)
+        self._log_robot_warning(
+            namespace,
+            "Nav2 goal for %s ABORTed. Clearing costmaps and resending in %.1fs (%d/%d)."
+            % (
+                stage,
+                self.nav_goal_retry_delay_sec,
+                used + 1,
+                self.nav_goal_max_retries,
+            ),
+        )
+        self._schedule_nav_goal_retry(key, context)
+        return True
+
+    def _trip_nav_stuck(self, namespace: str, stage: str, used: int) -> None:
+        """재시도를 다 쓴 회차를 그 자리에서 stuck 으로 접는다 (타임아웃 대기 생략)."""
+        if self._nav_stuck_tripped.get(namespace):
+            return
+        self._nav_stuck_tripped[namespace] = True
+        self._publish_stop(namespace)
+        self.get_logger().error(
+            "Nav2 is STUCK for %s at stage %s (%d retries exhausted). Ending this trial "
+            "now instead of waiting for the trial timeout."
+            % (namespace, stage, used)
+        )
+        self._log_robot_warning(
+            namespace,
+            "Trial ended early: Nav2 could not reach the %s goal after %d retries. "
+            "Recorded as stuck." % (stage, used),
+        )
+        self._write_result_report()
+
+    def _schedule_nav_goal_retry(self, key, context) -> None:
+        """지연 후 1회 재전송. 즉시 쏘면 costmap clear 가 반영되기 전이라 또 ABORT 된다."""
+        old = self._nav_retry_timers.pop(key, None)
+        if old is not None:
+            old.cancel()
+
+        # rclpy 에는 one-shot 타이머가 없다. 첫 발화에서 자기 자신을 취소해야 하는데,
+        # 딕셔너리에서 pop 한 결과에 의존하면(회차 리셋이 먼저 비운 경우) None 이 나와
+        # 취소에 실패하고 2초마다 goal 을 계속 쏘게 된다. 핸들을 클로저에 직접 잡는다.
+        holder = {}
+
+        def _fire() -> None:
+            timer = holder.get("timer")
+            if timer is not None:
+                timer.cancel()
+            self._nav_retry_timers.pop(key, None)
+            # 대기하는 사이 회차가 끊겼을 수 있다(abort 신호/리셋).
+            if self._motion_inhibited:
+                return
+            self._send_nav_goal(context)
+
+        timer = self.create_timer(self.nav_goal_retry_delay_sec, _fire)
+        holder["timer"] = timer
+        self._nav_retry_timers[key] = timer
+
     def _send_nav_goal(self, context) -> None:
+        # 모든 Nav2 goal 이 지나는 유일한 지점 — 회차가 끊긴 동안은 새 goal 을 막는다.
+        if self._motion_inhibited:
+            return
         namespace = context["namespace"]
         robot = context["robot"]
         pre_dock_process = context["pre_dock_process"]
@@ -1906,6 +3274,9 @@ class CapstoneTaskPlanner(Node):
                 "amr1_move_start_time",
                 "AMR1 Nav2 goal toward the shared pre_dock was sent.",
             )
+            # 전체 시간의 시작점은 "첫 번째 AMR"이 움직인 시각이라 두 인스턴스에 걸쳐
+            # min 을 잡아야 한다. 공유 마크에 기록한다(이미 더 이른 값이 있으면 유지).
+            self._mark_first_move_start(self._current_ros_time_sec())
         if stage in {"amr2_packing_station", "one_amr_target_packing_station"}:
             current_pose = self._latest_amcl_pose_by_namespace.get(namespace)
             if current_pose is not None:
@@ -1929,6 +3300,8 @@ class CapstoneTaskPlanner(Node):
         goal_handle = future.result()
         if not goal_handle.accepted:
             self.get_logger().warning("Pre-dock Nav2 goal was rejected.")
+            # 거부도 ABORT 와 같은 결과(로봇이 그 자리에 남음)이므로 같은 재시도를 태운다.
+            self._maybe_retry_nav_goal(context, GoalStatus.STATUS_ABORTED)
             return
 
         self.get_logger().info(
@@ -1987,7 +3360,37 @@ class CapstoneTaskPlanner(Node):
                 "%s Nav2 goal failed with status %d"
                 % (stage, result.status)
             )
+            # ★ 2026-08-04: 귀가 goal 은 실패해도 재시도한다. 예전에는 귀가 실패가
+            # 곧 회차 종료라 방치해도 됐지만, 이제는 회차가 전원 귀가를 기다리므로
+            # 여기서 포기하면 home_return_timeout_sec 을 통째로 낭비한다.
+            # (progress checker 의 movement_time_allowance 25s 로 ABORT 되는 경우가
+            # 대표적이다 — 상대 로봇에 잠시 막히기만 해도 걸린다.)
+            if (
+                stage == "amr1_return_home"
+                and self._mission_state is not None
+                and self._home_local_done_sec is None
+                and self._home_goal_retries < self.home_goal_max_retries
+            ):
+                current_pose = self._latest_amcl_pose_by_namespace.get(namespace)
+                if current_pose is not None:
+                    self._home_goal_retries += 1
+                    self._mission_state["amr1_home_sent"] = False
+                    self._log_robot_info(
+                        namespace,
+                        "Return-home goal failed (status %d). Retrying (%d/%d)."
+                        % (result.status, self._home_goal_retries, self.home_goal_max_retries),
+                    )
+                    self._send_amr1_home_goal(current_pose)
+                    return
+            # 귀가 외의 모든 스테이지는 여기서 일반 재시도를 받는다.
+            if self._maybe_retry_nav_goal(context, result.status):
+                return
             return
+
+        # goal 이 성공했으면 그 스테이지의 재시도 예산을 되돌려 준다. 한 회차에
+        # 같은 스테이지를 여러 번(주문마다) 지나므로, 리셋하지 않으면 뒤쪽 주문이
+        # 앞쪽 주문에서 쓴 예산 때문에 재시도를 못 받는다.
+        self._nav_goal_retries.pop((namespace, stage), None)
 
         robot = context["robot"]
         blocker = context["blocker"]
@@ -2111,6 +3514,9 @@ class CapstoneTaskPlanner(Node):
                 "COMPLETED",
                 "AMR1 returned to its initial position and finished the re-placement mission.",
             )
+            # 회차 종료 게이트에 이 로봇의 귀가를 공유한다. _record_result_event 보다
+            # 뒤에 둬야 리포트가 다시 쓰일 때 marks 가 이미 갱신돼 있다.
+            self._mark_home_done("arrived")
             return
 
         if stage == "amr1_retreat":
@@ -2149,11 +3555,91 @@ class CapstoneTaskPlanner(Node):
             }
             return
 
+    def _check_amcl_pose_guard(self) -> None:
+        """유효한 AMCL pose 가 일정 시간 끊기면 로봇을 세우고 회차를 발산으로 표시한다.
+
+        콜백의 pose 거부만으로는 부족하다 — 거부하면 플래너가 **옛 pose 를 계속 들고**
+        주행을 이어가기 때문이다. 발산이 지속되면 그 위치 정보는 이미 낡았으므로
+        멈추는 게 맞다. 멈춘 뒤에는 다음 trial_seq 가 상태를 리셋하고 정상 복구된다.
+        """
+        if not self.amcl_pose_guard_enabled or self._mission_state is None:
+            return
+        ns = self.robot_namespace
+        if self._amcl_guard_tripped.get(ns):
+            self._publish_stop(ns)   # 발동 후에는 계속 정지 유지
+            return
+        last = self._amcl_last_valid_time.get(ns)
+        if last is None:
+            return   # 아직 한 번도 못 받음 = 기동 전. 출발 게이트가 담당한다.
+        # ★ 2026-08-04: 임무를 마친 로봇은 검사 대상에서 뺀다.
+        # AMCL 은 update_min_d(0.02 m) 미만으로 움직이면 필터를 갱신하지 않아
+        # /amcl_pose 를 아예 발행하지 않는다. 즉 "정지 = 침묵"이 정상 동작이다.
+        # COMPLETED 는 홈에 도착해 회차가 끝난 상태라 정지가 당연한데, 가드는 그
+        # 침묵을 발산으로 읽어 **성공한 회차를 실패로 기록**한다.
+        # v4_2 실측(2026-08-03 야간, 주문 4개): 두 로봇 모두 COMPLETED 로 홈에 정지한
+        # 뒤 트립했고 "AMCL pose rejected" 는 0건 — 이상한 pose 는 하나도 없었다.
+        # 타임아웃 상향은 해법이 아니다. 주문 수가 늘면 회차가 길어져 다시 터진다.
+        if self._get_robot_mission_state(ns) == "COMPLETED":
+            return
+        stale = (self.get_clock().now() - last).nanoseconds / 1e9
+        if stale < self.amcl_pose_guard_timeout_sec:
+            return
+        rejected = self._amcl_reject_count.get(ns, 0)
+        self._amcl_guard_tripped[ns] = True
+        # ★ 2026-08-10: 원인을 구분해 기록한다.
+        # rejected == 0 이면 **이상한 pose 가 하나도 없었다**는 뜻이다. pose 가 튄 게
+        # 아니라 아예 발행되지 않은 것이고, AMCL 은 update_min_d(0.02 m) 미만으로
+        # 움직이면 필터를 갱신하지 않으므로 그 침묵의 원인은 "로봇이 멈춰 있다"이다.
+        # 즉 발산이 아니라 stuck 이다(실측 2026-08-08: 트립 5건 중 4건이 rejected=0,
+        # 트립 직전 300초간 좌표가 소수점 3자리까지 고정, Nav2 는 Aborting 146회).
+        # 둘 다 회차 실패인 건 같지만, 라벨이 틀리면 원인 분석이 통째로 어긋난다.
+        self._guard_trip_reason[ns] = "diverged" if rejected > 0 else "stuck"
+        self._publish_stop(ns)
+        if rejected > 0:
+            self.get_logger().error(
+                "AMCL pose guard TRIPPED for %s: no valid pose for %.1fs "
+                "(%d rejected in a row). AMCL really diverged. Stopping the robot and "
+                "marking this trial as diverged." % (ns, stale, rejected)
+            )
+            self._log_robot_info(
+                ns,
+                "AMCL pose guard tripped (real divergence, %d rejected) — robot stopped. "
+                "This trial is recorded as diverged; the next trial_seq will reset and "
+                "recover." % rejected,
+            )
+        else:
+            self.get_logger().error(
+                "AMCL pose guard TRIPPED for %s: no valid pose for %.1fs but 0 poses were "
+                "rejected — AMCL did NOT diverge. The robot has been standing still (AMCL "
+                "publishes nothing below update_min_d). Root cause is upstream: Nav2 gave "
+                "up or the lift bridge stalled. Marking this trial as STUCK."
+                % (ns, stale)
+            )
+            self._log_robot_info(
+                ns,
+                "Guard tripped with 0 rejected poses — this is NOT an AMCL divergence. The "
+                "robot stopped moving and AMCL went silent as a result. Recorded as stuck; "
+                "check the Nav2 abort log and lift_state.json for the real cause.",
+            )
+        self._write_result_report()
+
     def _coordination_step(self) -> None:
         try:
             if self._mission_state is None:
                 return
+            # 회차가 이미 끝났으면(마지막 팔레트 소멸) 어떤 워치독도 다시 제어를
+            # 걸어선 안 된다. 다음 trial_seq 가 상태를 리셋할 때까지 정지 유지.
+            if self._experiment_finished_seq == self._current_trial_seq:
+                return
+            # 회차가 끊긴 상태에서는 어떤 재디스패치도 하지 않는다(다음 trial_seq 가 해제).
+            if self._motion_inhibited:
+                return
 
+            self._check_amcl_pose_guard()
+            # Nav2 결과를 못 받아도 실제로 슬롯에 서 있으면 귀가로 인정한다.
+            self._check_home_arrival_fallback()
+            # 배달을 끝내고 스테이션을 벗어났으면 선점을 풀어 상대에게 넘긴다.
+            self._check_packing_release()
             self._log_pre_dock_tracking_once_per_second()
 
             amr1_namespace = self._mission_state.get("amr1_namespace")
@@ -2496,6 +3982,134 @@ class CapstoneTaskPlanner(Node):
         self._mission_state[heading_key] = float(current_pose[2])
         return pose
 
+    def _current_pallet_line(self) -> str | None:
+        """현재 주문의 팔레트 라인 문자. "PalletBin_E_02" → "E"."""
+        parts = (self.target_pallet or "").split("_")
+        if len(parts) < 3:
+            return None
+        return parts[1].strip().upper() or None
+
+    @staticmethod
+    def _pallet_line_of(pallet_name: str) -> str | None:
+        """팔레트 이름 → 라인 문자. "PalletBin_E_01" → "E".
+
+        _current_pallet_line 은 '현재 주문'만 보므로, 로드 시점에 전 팔레트를 훑는
+        보정에는 쓸 수 없다.
+        """
+        parts = (pallet_name or "").split("_")
+        if len(parts) < 3:
+            return None
+        return parts[1].strip().upper() or None
+
+    def _apply_pallet_pose_corrections(self, pallets: dict) -> dict:
+        """prim_structure 로 읽은 팔레트 좌표에 라인별 보정을 더해 돌려준다.
+
+        이 보정은 **팔레트 좌표 자체**를 옮기므로 pre_dock 계산, 도킹 접근 목표,
+        재배치 목표 등 팔레트 pose 를 쓰는 모든 경로에 한 번에 반영된다. 예전에
+        Map01_prim_structure.txt 를 직접 고쳐 얻던 효과와 동일하되, main.py 의
+        재생성으로 날아가지 않는다.
+
+        재픽업 보정(_repickup_lateral_offset_x)과는 별개다 — 그쪽은 '임시배치했다가
+        다시 집을 때'의 목표에만 걸리고, 이쪽은 팔레트의 기준 좌표 자체다.
+        """
+        lines = [
+            str(line).strip().upper()
+            for line in (self.get_parameter("pallet_pose_correction_lines").value or [])
+            if str(line).strip()
+        ]
+        if not lines:
+            return pallets
+        dx = list(self.get_parameter("pallet_pose_correction_x").value or [])
+        dy = list(self.get_parameter("pallet_pose_correction_y").value or [])
+        if len(dx) != len(lines) or len(dy) != len(lines):
+            self.get_logger().error(
+                "pallet_pose_correction_* length mismatch: lines=%d x=%d y=%d. "
+                "Disabling the pallet pose correction for every line."
+                % (len(lines), len(dx), len(dy))
+            )
+            return pallets
+
+        corrections = {
+            line: (float(dx[index]), float(dy[index]))
+            for index, line in enumerate(lines)
+        }
+        corrected = {}
+        applied = []
+        for name, pallet in pallets.items():
+            entry = corrections.get(self._pallet_line_of(name))
+            if entry is None or (abs(entry[0]) < 1e-9 and abs(entry[1]) < 1e-9):
+                corrected[name] = pallet
+                continue
+            corrected[name] = PalletSpec(
+                name=pallet.name,
+                prim_path=pallet.prim_path,
+                pose=Pose3D(
+                    pallet.pose.x + entry[0],
+                    pallet.pose.y + entry[1],
+                    pallet.pose.z,
+                ),
+            )
+            applied.append(
+                "%s (%.6f, %.6f) -> (%.6f, %.6f)"
+                % (
+                    name,
+                    pallet.pose.x,
+                    pallet.pose.y,
+                    corrected[name].pose.x,
+                    corrected[name].pose.y,
+                )
+            )
+        if applied:
+            self.get_logger().info(
+                "Pallet pose correction applied to %d pallet(s) on lines %s: %s"
+                % (len(applied), ", ".join(sorted(corrections)), "; ".join(applied))
+            )
+        return corrected
+
+    def _load_repickup_lateral_offsets(self) -> dict:
+        """라인 → (blocker_x, target_x) 보정 맵.
+
+        세 파라미터(lines / blocker_x / target_x)를 **인덱스로** 대응시킨다. 길이가
+        어긋나면 어느 라인에 어느 값이 걸릴지 보장할 수 없으므로 보정 전체를 끈다 —
+        엉뚱한 라인에 반대 부호가 걸려 팔레트를 치는 것보다 안전하다.
+        """
+        lines = [
+            str(line).strip().upper()
+            for line in (self.get_parameter("repickup_lateral_offset_lines").value or [])
+            if str(line).strip()
+        ]
+        blocker_x = list(
+            self.get_parameter("repickup_lateral_offset_blocker_x").value or []
+        )
+        target_x = list(
+            self.get_parameter("repickup_lateral_offset_target_x").value or []
+        )
+        if not lines:
+            return {}
+        if len(blocker_x) != len(lines) or len(target_x) != len(lines):
+            self.get_logger().error(
+                "repickup_lateral_offset_* length mismatch: lines=%d blocker_x=%d "
+                "target_x=%d. Disabling the re-pickup lateral offset for every line."
+                % (len(lines), len(blocker_x), len(target_x))
+            )
+            return {}
+        return {
+            line: (float(blocker_x[index]), float(target_x[index]))
+            for index, line in enumerate(lines)
+        }
+
+    def _repickup_lateral_offset_x(self, pallet_key: str) -> float:
+        """임시배치 팔레트 재픽업 목표에 더할 월드 x 보정량.
+
+        보정 맵에 없는 라인은 0.0 을 돌려주므로, 지금 정상 동작하는 라인(B/H 등)의
+        경로는 전혀 바뀌지 않는다.
+        """
+        line = self._current_pallet_line()
+        entry = None if line is None else self.repickup_lateral_offsets.get(line)
+        if entry is None:
+            return 0.0
+        return entry[0] if pallet_key == "blocker" else entry[1]
+
     def _get_reacquire_pallet_pose(self, pallet_key: str) -> Pose3D | None:
         if self._mission_state is None:
             return None
@@ -2509,13 +4123,17 @@ class CapstoneTaskPlanner(Node):
         offset = (
             self.target_repickup_forward_offset if pallet_key == "target" else 0.0
         )
-        if abs(offset) < 1e-6:
-            return remembered_pose
         heading = self._get_reacquire_pallet_heading(pallet_key)
         if heading is None:
+            # 드롭 heading 미기록 → forward 보정은 방향을 모르니 포기하고, 축이 고정된
+            # x 편심 보정만 적용한다.
+            offset = 0.0
+            heading = 0.0
+        lateral_x = self._repickup_lateral_offset_x(pallet_key)
+        if abs(offset) < 1e-6 and abs(lateral_x) < 1e-6:
             return remembered_pose
         return Pose3D(
-            remembered_pose.x + (offset * math.cos(heading)),
+            remembered_pose.x + (offset * math.cos(heading)) + lateral_x,
             remembered_pose.y + (offset * math.sin(heading)),
             remembered_pose.z,
         )
@@ -2547,10 +4165,11 @@ class CapstoneTaskPlanner(Node):
         remembered_pose = self._mission_state.get("blocker_wait_drop_pose")
         if isinstance(remembered_pose, Pose3D):
             offset = self.blocker_repickup_forward_offset
-            if abs(offset) < 1e-6:
+            lateral_x = self._repickup_lateral_offset_x("blocker")
+            if abs(offset) < 1e-6 and abs(lateral_x) < 1e-6:
                 return remembered_pose
             return Pose3D(
-                remembered_pose.x + (offset * math.cos(target_heading)),
+                remembered_pose.x + (offset * math.cos(target_heading)) + lateral_x,
                 remembered_pose.y + (offset * math.sin(target_heading)),
                 remembered_pose.z,
             )
@@ -2572,7 +4191,7 @@ class CapstoneTaskPlanner(Node):
 
         drop pose/heading 이 아직 기록되지 않았으면 (None, None, None).
         """
-        drop_pose = self._get_reacquire_pallet_pose("blocker")  # raw blocker_wait_drop_pose
+        drop_pose = self._get_reacquire_pallet_pose("blocker")  # blocker_wait_drop_pose (+x 편심 보정)
         heading = self._get_reacquire_pallet_heading("blocker")  # blocker_wait_drop_heading
         if drop_pose is None or heading is None:
             return None, None, None
@@ -3199,7 +4818,12 @@ class CapstoneTaskPlanner(Node):
         if amr1_robot is None or amr1_namespace is None or target is None:
             return
 
-        packing_pose = self._compute_packing_station_pose()
+        # 배달지는 선착순 선점이다(안쪽 먼저). 선점에 실패하면 설정된 단일
+        # 스테이션으로 떨어진다 — 단독 실행/후보 1개 상황의 기존 동작.
+        packing_pose = self._claim_packing_station(
+            amr1_namespace, self._compute_packing_station_pose()
+        )
+        packing_label = self._packing_station_label(packing_pose)
         packing_heading = math.atan2(
             packing_pose.y - current_pose[1],
             packing_pose.x - current_pose[0],
@@ -3220,8 +4844,14 @@ class CapstoneTaskPlanner(Node):
             ),
         }
         self.get_logger().info(
-            "AMR1 picked the target pallet at target wait pose. Sending Nav2 goal to PackingStation at (%.3f, %.3f), yaw=%.3f."
-            % (packing_pose.x, packing_pose.y, packing_heading)
+            "AMR1 picked the target pallet at target wait pose. Sending Nav2 goal to "
+            "PackingStation at (%.3f, %.3f), yaw=%.3f. [claimed %s]"
+            % (packing_pose.x, packing_pose.y, packing_heading, packing_label)
+        )
+        self._log_robot_info(
+            amr1_namespace,
+            "Claimed PackingStation %s at (%.3f, %.3f) for this delivery."
+            % (packing_label, packing_pose.x, packing_pose.y),
         )
         self._manual_control_namespaces.discard(amr1_namespace)
         self._docking_state = None
@@ -3336,9 +4966,25 @@ class CapstoneTaskPlanner(Node):
                 blocker_wait_pose = self._get_reacquire_pallet_pose("blocker")
                 blocker_wait_heading = self._get_reacquire_pallet_heading("blocker")
                 if blocker_wait_pose is None or blocker_wait_heading is None:
+                    # 드롭 pose 미기록 → retreat 재계산으로 대체. 이 경로에는 x 편심
+                    # 보정이 들어가지 않는다(보정은 드롭 pose 기준으로만 의미가 있다).
                     retreat_pose, retreat_yaw = self._compute_amr1_retreat_pose(current_pose)
                     blocker_wait_pose = retreat_pose
                     blocker_wait_heading = retreat_yaw
+                else:
+                    blocker_lateral_x = self._repickup_lateral_offset_x("blocker")
+                    if abs(blocker_lateral_x) >= 1e-6:
+                        self._log_robot_info(
+                            namespace,
+                            "Blocker re-pickup lateral offset applied for line %s: x %+.3f m "
+                            "(drop pose → (%.3f, %.3f))."
+                            % (
+                                self._current_pallet_line(),
+                                blocker_lateral_x,
+                                blocker_wait_pose.x,
+                                blocker_wait_pose.y,
+                            ),
+                        )
                 # 중간정렬 정지 기준 = offset 적용 전 드롭(재획득) 위치. offset 만큼 목적지가
                 # 팔레트 밑으로 더 들어가 있어도 정확히 드롭 위치 1.0 m 전에서 멈추도록 한다.
                 self._docking_state["repickup_mid_align_ref_pose"] = blocker_wait_pose
@@ -3555,7 +5201,10 @@ class CapstoneTaskPlanner(Node):
             return
         self._mission_state["amr1_home_sent"] = True
         current_yaw = current_pose[2]
-        home_pose = Pose3D(amr1_robot.pose.x, amr1_robot.pose.y, amr1_robot.pose.z)
+        own_home = Pose3D(amr1_robot.pose.x, amr1_robot.pose.y, amr1_robot.pose.z)
+        # ★ 복귀 슬롯 선착순 배정: 먼저 복귀 상태가 된 AMR 이 안쪽 자리를 가져간다.
+        # 자기 초기위치로 고정하면 나중에 오는 AMR 이 이미 주차한 AMR 을 피해 돌아야 한다.
+        home_pose = self._claim_home_pose(amr1_namespace, own_home)
         context = {
             "stage": "amr1_return_home",
             "robot": amr1_robot,
@@ -3571,31 +5220,86 @@ class CapstoneTaskPlanner(Node):
                 pre_dock_yaw=current_yaw,
             ),
         }
+        swapped = (
+            abs(home_pose.x - own_home.x) > 1e-6 or abs(home_pose.y - own_home.y) > 1e-6
+        )
         self.get_logger().info(
-            "AMR1 finished placing the blocker pallet into the former target pallet slot. Sending Nav2 goal back to its initial position at (%.3f, %.3f)."
-            % (home_pose.x, home_pose.y)
+            "AMR1 finished placing the blocker pallet into the former target pallet slot. "
+            "Sending Nav2 goal back to the claimed return slot at (%.3f, %.3f)%s."
+            % (
+                home_pose.x,
+                home_pose.y,
+                " [inner slot claimed first; own initial position was (%.3f, %.3f)]"
+                % (own_home.x, own_home.y)
+                if swapped
+                else " [own initial position]",
+            )
         )
         self._send_nav_goal(context)
 
     # === packing 도착 후처리(멀티오더): delete → lift_down → 180 turn → 다음 주문 ===
     def _start_one_amr_packing_post_sequence(self, namespace, current_pose) -> None:
+        # 같은 배달에 대해 두 번 들어오면 delivered_count 가 부풀어 회차가 조기 종료된다.
+        # _mission_state 는 주문마다 새로 만들어지므로 주문 단위 가드로 충분하다.
+        if self._mission_state is not None:
+            if self._mission_state.get("packing_post_started"):
+                return
+            self._mission_state["packing_post_started"] = True
         delivered_target = (
             None if self._mission_state is None else self._mission_state.get("target")
         )
         target_prim_path = (
             delivered_target.prim_path if delivered_target is not None else ""
         )
+        marks = {}
         if target_prim_path:
             self._write_pallet_delete_command(target_prim_path)
             self.get_logger().info(
                 "Wrote pallet delete command for delivered target %s." % target_prim_path
             )
+            # 팔레트가 사라지는 이 시점이 회차의 측정 종료점이다. 공유 마크에 배달을
+            # 기록하고, 이번이 주문 큐의 마지막이면 all_delivered 가 선다.
+            marks = self._mark_delivery(self._current_ros_time_sec())
         self._publish_stop(namespace)
         self._set_robot_mission_state(
             namespace,
             "PACKING_FINALIZING",
             "AMR at PackingStation: deleting pallet, preparing lift_down + 180 turn.",
         )
+        if marks.get("all_delivered"):
+            # ★ 2026-08-04: 마지막 주문도 **아래 정상 경로를 그대로 탄다.**
+            # 예전에는 여기서 180° 회전/귀가를 건너뛰고 즉시 _finish_experiment_trial 을
+            # 불렀는데, 그러면 (a) 사용자가 요구한 '복귀까지 포함한 회차 종료'가 안 되고
+            # (b) 마지막 배달이 아닌 **다른 로봇의 리프트다운이 중도 절단**됐다
+            # (실측 trial_18: PACKING_LIFTDOWN 4562.65 → COMPLETED 4563.0, 0.35 초).
+            # 이제는 packing_delete_wait → packing_liftdown → packing_turn 을 거쳐
+            # _packing_turn_step 이 주문 큐가 빈 것을 확인하고 _send_amr1_home_goal 로
+            # 넘긴다. 회차는 전원이 귀가한 뒤 _experiment_finish_step 이 끝낸다.
+            # 측정 종료점(last_delivery_sec)은 팔레트가 사라진 이 시점 그대로다.
+            #
+            # 아래 즉시 리프트다운 명령은 **안전망으로 남긴다**(정상 하강은
+            # _packing_liftdown_step 이 검증까지 한다).
+            # ★ 2026-08-02 실측: 브리지 리셋이 내부 target 을 0 으로 만들어도 곧바로
+            # stale 한 lift_cmd_<ns>.json(0.04)을 다시 읽어 되돌린다.
+            #   t=217.28 COMPLETED  lift=0.0400  → t=234.13 회차2 시작  lift=0.0400
+            # 포크가 4 cm 올라간 채 다음 회차가 시작되면 블로커 도킹 때 포크가
+            # 팔레트 구멍 높이를 지나 위를 들이받는다(B_01 충돌의 직접 원인).
+            # 여기서 명령 파일을 0 으로 써 두면 회차가 도중에 끊겨도 그 문제가 없다.
+            self._log_robot_info(
+                namespace,
+                "Last order pallet delivered (%d/%d). Continuing with lift down, "
+                "180 turn and the return home before the trial ends."
+                % (
+                    int(marks.get("delivered_count", 0) or 0),
+                    int(marks.get("order_total", 0) or 0),
+                ),
+            )
+            self._write_lift_cmd(namespace, 0.0)
+            self._log_robot_info(
+                namespace,
+                "Commanded lift down (0.0) immediately as a safety net so the next trial "
+                "does not start with the fork raised even if the trial is cut short.",
+            )
         self._docking_state = {
             "phase": "packing_delete_wait",
             "stage": "one_amr_packing_post",
@@ -3737,6 +5441,11 @@ class CapstoneTaskPlanner(Node):
 
     def _docking_step(self) -> None:
         try:
+            # 회차가 끊긴 상태에서는 phase 를 진행시키지도 않는다. 명령은
+            # _publish_cmd_vel 이 0 으로 눌러주지만, 상태머신이 계속 돌면 텔레포트된
+            # 좌표를 기준으로 phase 가 잘못 전이돼 다음 회차까지 오염된다.
+            if self._motion_inhibited:
+                return
             if self._docking_state is None:
                 return
 
@@ -3747,7 +5456,9 @@ class CapstoneTaskPlanner(Node):
 
             self._log_manual_phase_state_once_per_second(current_pose)
             phase = self._docking_state["phase"]
-            if phase == "align":
+            if phase == "pre_dock_fine_approach":
+                self._pre_dock_fine_approach_step(current_pose)
+            elif phase == "align":
                 self._align_step(current_pose)
             elif phase == "pre_turn_forward":
                 self._pre_turn_forward_step(current_pose)
@@ -3810,6 +5521,118 @@ class CapstoneTaskPlanner(Node):
                     % (exc, traceback.format_exc()),
                 )
 
+    def _start_pre_dock_fine_approach(
+        self,
+        namespace: str,
+        robot,
+        blocker,
+        pre_dock_process,
+        current_pose: tuple[float, float, float],
+        reason: str,
+        lift_target_position: float | None,
+        initial_carrying_load: bool,
+        post_reverse_stage: str | None,
+        gap: float,
+    ) -> None:
+        """Nav2 가 남긴 pre_dock 위치 오차를 수동 주행으로 마저 좁힌다."""
+        active_context = self._active_nav_context_by_namespace.get(namespace)
+        if active_context is not None:
+            goal_handle = active_context.get("goal_handle")
+            if goal_handle is not None:
+                goal_handle.cancel_goal_async()
+                active_context["planner_manual_handoff"] = True
+        self._manual_control_namespaces.add(namespace)
+        self._docking_state = {
+            "phase": "pre_dock_fine_approach",
+            "namespace": namespace,
+            "robot": robot,
+            "blocker": blocker,
+            "pre_dock_process": pre_dock_process,
+            # 진행상황 로그(_log_manual_phase_state_once_per_second)가 pre_dock 잔여거리를
+            # 찍을 수 있도록 같은 키 이름으로 넣어 둔다.
+            "pre_dock_pose": pre_dock_process.pre_dock_pose,
+            "carrying_load": initial_carrying_load,
+            "fine_approach_start_time": self.get_clock().now(),
+            "fine_approach_args": {
+                "namespace": namespace,
+                "robot": robot,
+                "blocker": blocker,
+                "pre_dock_process": pre_dock_process,
+                "reason": reason,
+                "lift_target_position": lift_target_position,
+                "initial_carrying_load": initial_carrying_load,
+                "post_reverse_stage": post_reverse_stage,
+            },
+        }
+        self._log_robot_info(
+            namespace,
+            "Nav2 stopped %.3f m from pre_dock (%.3f, %.3f). Fine-approaching manually to within %.3f m before docking."
+            % (
+                gap,
+                pre_dock_process.pre_dock_pose.x,
+                pre_dock_process.pre_dock_pose.y,
+                self.pre_dock_fine_approach_tolerance,
+            ),
+        )
+
+    def _pre_dock_fine_approach_step(
+        self, current_pose: tuple[float, float, float]
+    ) -> None:
+        if self._docking_state is None:
+            return
+        namespace = self._docking_state["namespace"]
+        pre_dock_process = self._docking_state["pre_dock_process"]
+        target = pre_dock_process.pre_dock_pose
+        current_x, current_y, current_yaw = current_pose
+        delta_x = target.x - current_x
+        delta_y = target.y - current_y
+        distance = math.hypot(delta_x, delta_y)
+
+        elapsed = (
+            self.get_clock().now() - self._docking_state["fine_approach_start_time"]
+        ).nanoseconds / 1e9
+        timed_out = elapsed >= self.pre_dock_fine_approach_timeout_sec
+
+        if distance <= self.pre_dock_fine_approach_tolerance or timed_out:
+            self._publish_stop(namespace)
+            self._log_robot_info(
+                namespace,
+                "Fine approach finished: residual=%.3f m elapsed=%.2fs timed_out=%s. Starting docking."
+                % (distance, elapsed, timed_out),
+            )
+            args = self._docking_state["fine_approach_args"]
+            self._docking_state = None
+            self._start_docking_from_current_pose(
+                current_pose=current_pose, skip_fine_approach=True, **args
+            )
+            return
+
+        # 남은 거리가 짧으므로 전/후진 중 회전이 적은 쪽을 고른다(180° 제자리 회전 회피).
+        bearing = math.atan2(delta_y, delta_x)
+        forward_error = self._normalize_angle(bearing - current_yaw)
+        if abs(forward_error) <= math.pi / 2.0:
+            direction = 1.0
+            yaw_error = forward_error
+        else:
+            direction = -1.0
+            yaw_error = self._normalize_angle(bearing + math.pi - current_yaw)
+
+        max_angular = self.pre_dock_fine_approach_max_angular_speed
+        angular_z = max(
+            -max_angular,
+            min(max_angular, self.pre_dock_fine_approach_heading_gain * yaw_error),
+        )
+        if abs(yaw_error) > self.pre_dock_fine_approach_align_tolerance:
+            # 아직 방향이 많이 어긋남 → 제자리 회전만.
+            linear_x = 0.0
+        else:
+            linear_x = direction * min(
+                self.pre_dock_fine_approach_speed,
+                # 목표 근처에서 자연 감속(1초 안에 도달할 속도로 캡).
+                max(distance, self.pre_dock_fine_approach_tolerance),
+            )
+        self._publish_cmd_vel(namespace, linear_x, angular_z)
+
     def _start_docking_from_current_pose(
         self,
         namespace: str,
@@ -3821,7 +5644,30 @@ class CapstoneTaskPlanner(Node):
         lift_target_position: float | None = None,
         initial_carrying_load: bool = False,
         post_reverse_stage: str | None = None,
+        skip_fine_approach: bool = False,
     ) -> None:
+        # Nav2 가 xy_goal_tolerance 안에서 멈춰 pre_dock 과 어긋나 있으면, 먼저 정확한
+        # pre_dock 좌표까지 수동으로 기어간 뒤(_pre_dock_fine_approach_step) 여기로
+        # 되돌아온다. 모든 도킹 진입점이 이 함수를 거치므로 훅이 한 곳이면 충분하다.
+        if not skip_fine_approach and self.pre_dock_fine_approach_enabled:
+            gap = math.hypot(
+                pre_dock_process.pre_dock_pose.x - current_pose[0],
+                pre_dock_process.pre_dock_pose.y - current_pose[1],
+            )
+            if gap > self.pre_dock_fine_approach_tolerance:
+                self._start_pre_dock_fine_approach(
+                    namespace=namespace,
+                    robot=robot,
+                    blocker=blocker,
+                    pre_dock_process=pre_dock_process,
+                    current_pose=current_pose,
+                    reason=reason,
+                    lift_target_position=lift_target_position,
+                    initial_carrying_load=initial_carrying_load,
+                    post_reverse_stage=post_reverse_stage,
+                    gap=gap,
+                )
+                return
         if (
             self._mission_state is not None
             and namespace == self._mission_state.get("amr1_namespace")
@@ -4150,7 +5996,11 @@ class CapstoneTaskPlanner(Node):
             target_heading=desired_heading,
             stop_tolerance=self.pre_turn_brake_tolerance,
             gain=self.pre_turn_heading_gain,
-            max_speed=self.pre_turn_max_angular_speed,
+            # ★ 2026-08-04: pre_turn_max_angular_speed(1.1) 를 빌려 쓰던 것을 재픽업
+            # 전용 상한으로 바꾼다. blocker 쪽 stay_align 은 이미 이 값을 쓰고 있어
+            # (stay_align_max_angular_speed_override) 두 재픽업 정렬의 속도가 통일된다.
+            # 첫 도킹의 pre_turn_forward 는 계속 1.1 을 쓴다 — 그쪽은 문제가 없다.
+            max_speed=self.repickup_align_max_angular_speed,
             reason="Rotate in place toward the straight-line heading before starting the target wait pickup approach",
         )
 
@@ -4554,6 +6404,7 @@ class CapstoneTaskPlanner(Node):
             # per-tick yaw 무변화 검사 기준 시드 + 리셋 로그 스로틀 초기화.
             self._docking_state["settle_prev_pose"] = current_pose
             self._docking_state["settle_last_reset_log_time"] = None
+            self._reset_lift_align_stall_state()
             return
 
         # 사용자 요청: lift_align 을 일정 각속도(YAML lift_align_rotation_speed, 현재 20°/6초 ≈ 0.0582 rad/s)로 구동.
@@ -4561,7 +6412,99 @@ class CapstoneTaskPlanner(Node):
         # 을 우회하고 상수 속도를 직접 발행한다 (적재·무적재 동일). 완료 판정은 위쪽의
         # lift_align_completion_tolerance 게이트가 담당하므로 별도 감속 불필요.
         angular_z = math.copysign(self.lift_align_rotation_speed, yaw_error)
+        angular_z = self._apply_lift_align_stall_boost(namespace, current_yaw, angular_z)
         self._publish_cmd_vel(namespace, 0.0, angular_z)
+
+    def _reset_lift_align_stall_state(self) -> None:
+        """lift_align 정체 감지 상태 초기화. lift_align 을 벗어날 때마다 호출."""
+        if self._docking_state is None:
+            return
+        for key in (
+            "lift_align_stall_prev_yaw",
+            "lift_align_stall_since",
+            "lift_align_stall_speed",
+            "lift_align_stall_log_time",
+        ):
+            self._docking_state.pop(key, None)
+
+    def _apply_lift_align_stall_boost(
+        self, namespace: str, current_yaw: float, angular_z: float
+    ) -> float:
+        """lift_align 이 정지마찰에 걸려 안 돌면 각속도를 단계적으로 올린다.
+
+        ★ 2026-08-07: lift_align 은 게인·브레이크·돌파 부스트를 전부 우회하고
+        lift_align_rotation_speed(0.0873 rad/s = 5.0°/s) 상수만 발행한다. 그런데 이
+        값이 Isaac 차동구동의 정지마찰 돌파 임계 근처라, 남은 오차가 1~2° 밖에
+        안 되는데도 로봇이 물리적으로 한 발짝도 못 도는 사례가 반복됐다.
+        속도 지령이 낮다 → 토크가 부족하다 → 안 움직인다 → 오차 그대로라 같은 낮은
+        지령이 다시 나간다, 로 빠져나올 수 없는 고리가 된다.
+        실측:
+          - 2026-07-31 이전(0.0582 = 3.33°/s): 남은 오차 1.8°, 210초 정지, 6회 중 4회 실패
+            → 0.0873 로 1.5배 올려 완화했으나 임계 근처라 재발
+          - 2026-08-07 One_AMR 4주문 2회차: 남은 오차 1.83°(완료까지 1.03°만 남음),
+            angular=0.087 을 206초 발행, current_yaw 가 소수 셋째 자리까지 불변
+          - 같은 원인으로 3주문 10회 중 4회차 실패
+        상수를 더 올리는 대신(또 임계 근처면 재발하고, 완료 임계가 0.8°로 촘촘해
+        overshoot 위험) **안 도는 게 관측될 때만** 올린다. yaw 가 다시 움직이는 순간
+        기본 속도로 되돌리므로 정지마찰만 깨고 정밀도는 그대로 유지된다.
+
+        정체 판정은 'yaw 변화 < epsilon 이 stall_sec 연속'이다. AMCL update_min_a 가
+        0.5°(0.0087 rad)이고 기본 속도가 5°/s 라 정상 회전 중에는 0.1초마다 pose 가
+        갱신된다 — epsilon(0.2°)보다 크므로 오탐하지 않는다. 반대로 로봇이 완전히
+        멈추면 AMCL 이 발행을 멈춰 yaw 가 그대로 굳으므로 확실히 잡힌다.
+        """
+        if self._docking_state is None or self.lift_align_stall_detect_sec <= 0.0:
+            return angular_z
+        base = abs(self.lift_align_rotation_speed)
+        ceiling = max(base, self.in_place_breakaway_lift_align_static_max_angular_speed)
+        now = self.get_clock().now()
+        prev_yaw = self._docking_state.get("lift_align_stall_prev_yaw")
+        stall_since = self._docking_state.get("lift_align_stall_since")
+        speed = self._docking_state.get("lift_align_stall_speed")
+        if prev_yaw is None or stall_since is None or speed is None:
+            # 이 lift_align 진입의 첫 틱 — 기준만 심고 기본 속도로 나간다.
+            self._docking_state["lift_align_stall_prev_yaw"] = current_yaw
+            self._docking_state["lift_align_stall_since"] = now
+            self._docking_state["lift_align_stall_speed"] = base
+            return angular_z
+
+        moved = (
+            abs(self._normalize_angle(current_yaw - float(prev_yaw)))
+            >= self.lift_align_stall_yaw_epsilon
+        )
+        if moved:
+            # 돌기 시작했다 → 부스트 해제. 남은 미세 정렬은 기본 속도로 한다.
+            if speed > base:
+                self._log_robot_info(
+                    namespace,
+                    "lift_align started rotating again; dropping the stall boost "
+                    "%.4f -> %.4f rad/s (%.2f -> %.2f deg/s)."
+                    % (speed, base, math.degrees(speed), math.degrees(base)),
+                )
+            speed = base
+            self._docking_state["lift_align_stall_since"] = now
+        elif (now - stall_since).nanoseconds / 1e9 >= self.lift_align_stall_detect_sec:
+            boosted = min(speed * self.lift_align_stall_boost_scale, ceiling)
+            self._docking_state["lift_align_stall_since"] = now
+            if boosted > speed:
+                self._log_robot_info(
+                    namespace,
+                    "lift_align stalled for %.1fs with no yaw change (static friction). "
+                    "Boosting angular speed %.4f -> %.4f rad/s (%.2f -> %.2f deg/s, "
+                    "ceiling %.4f)."
+                    % (
+                        self.lift_align_stall_detect_sec,
+                        speed,
+                        boosted,
+                        math.degrees(speed),
+                        math.degrees(boosted),
+                        ceiling,
+                    ),
+                )
+            speed = boosted
+        self._docking_state["lift_align_stall_prev_yaw"] = current_yaw
+        self._docking_state["lift_align_stall_speed"] = speed
+        return math.copysign(speed, angular_z)
 
     def _wait_pose_align_forward_step(self, current_pose: tuple[float, float, float]) -> None:
         """Capstone_workspace RELOCATING 패턴: reverse 로 wait_pose 도착 후 forward dock.
@@ -5365,6 +7308,26 @@ class CapstoneTaskPlanner(Node):
                     target_drop_pose = self._mission_state.get("target_wait_drop_pose")
                     if not isinstance(target_drop_pose, Pose3D):
                         target_drop_pose = target_wait_pose
+                    # ★ 2026-08-04: D/E/F 임시배치 x 편심 보정. 여기서 한 번 되밀어 두면
+                    # 진행 heading·최종 목적지·중간정렬 기준점이 모두 같은 기준을 쓴다.
+                    target_lateral_x = self._repickup_lateral_offset_x("target")
+                    if abs(target_lateral_x) >= 1e-6:
+                        target_drop_pose = Pose3D(
+                            target_drop_pose.x + target_lateral_x,
+                            target_drop_pose.y,
+                            target_drop_pose.z,
+                        )
+                        self._log_robot_info(
+                            namespace,
+                            "Target re-pickup lateral offset applied for line %s: x %+.3f m "
+                            "(drop pose → (%.3f, %.3f))."
+                            % (
+                                self._current_pallet_line(),
+                                target_lateral_x,
+                                target_drop_pose.x,
+                                target_drop_pose.y,
+                            ),
+                        )
                     target_wait_pickup_heading = math.atan2(
                         target_drop_pose.y - current_pose[1],
                         target_drop_pose.x - current_pose[0],
@@ -6294,6 +8257,12 @@ class CapstoneTaskPlanner(Node):
         self._get_cmd_vel_publisher(namespace).publish(msg)
 
     def _publish_cmd_vel(self, namespace: str, linear_x: float, angular_z: float) -> None:
+        # ★ 플래너가 내보내는 모든 명령이 지나는 유일한 지점이다. 회차가 끊긴 상태
+        # (abort)에서는 무조건 0 으로 눌러야 한다 — 상위에서 _publish_stop 을 걸어도
+        # 도킹 타이머가 다음 틱에 곧바로 덮어쓴다.
+        if self._motion_inhibited:
+            linear_x = 0.0
+            angular_z = 0.0
         publisher = self._get_cmd_vel_publisher(namespace)
         msg = Twist()
         msg.linear.x = linear_x
@@ -6376,9 +8345,52 @@ class CapstoneTaskPlanner(Node):
             value = states.get(namespace)
             if value is None:
                 return None
-            return float(value)
+            value = float(value)
         except (FileNotFoundError, json.JSONDecodeError, ValueError):
             return None
+        # ★ 2026-08-10: Isaac 브리지의 articulation 핸들이 끊기면 lift_state 에 NaN 이
+        # 실려 온다(json 은 NaN 을 그대로 파싱한다). NaN 은 어떤 비교도 False 라 리프트
+        # 완료 판정이 영영 성립하지 않고, 로봇은 출발도 못 한 채 회차 타임아웃까지
+        # 방치된다. 브리지 쪽에도 재바인딩 워치독을 넣었지만, 그게 실패하는 경우
+        # (headless 라 Script Editor 로 손댈 수 없다) 회차를 빨리 접는 쪽이 훨씬 싸다.
+        if not math.isfinite(value):
+            self._note_lift_nan(namespace)
+            return None
+        self._lift_nan_since.pop(namespace, None)
+        return value
+
+    def _note_lift_nan(self, namespace: str) -> None:
+        """lift_state 가 NaN 인 상태가 이어지면 회차를 stuck 으로 접는다."""
+        if self._lift_stall_tripped.get(namespace):
+            return
+        now = self.get_clock().now()
+        first = self._lift_nan_since.get(namespace)
+        if first is None:
+            self._lift_nan_since[namespace] = now
+            self._log_robot_warning(
+                namespace,
+                "lift_state.json reports NaN — the Isaac lift bridge lost its articulation "
+                "handle. Watching for %.0fs before failing this trial."
+                % self.lift_stall_timeout_sec,
+            )
+            return
+        stalled = (now - first).nanoseconds / 1e9
+        if stalled < self.lift_stall_timeout_sec:
+            return
+        self._lift_stall_tripped[namespace] = True
+        self._publish_stop(namespace)
+        self.get_logger().error(
+            "Lift bridge STALLED for %s: lift_state has been NaN for %.0fs. The robot "
+            "cannot lift and will never finish. Marking this trial as stuck. Recovery "
+            "requires restarting Isaac (headless has no Script Editor)."
+            % (namespace, stalled)
+        )
+        self._log_robot_warning(
+            namespace,
+            "Lift bridge stalled (lift_state=NaN for %.0fs) — trial recorded as stuck."
+            % stalled,
+        )
+        self._write_result_report()
 
     def _format_lift_state_for_log(self, namespace: str) -> str:
         current_lift = self._read_lift_state(namespace)

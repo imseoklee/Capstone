@@ -1,0 +1,24 @@
+{
+  "repeat_count": 10,
+  "partial": true,
+  "clock": "sim_time",
+  "namespaces": {
+    "iw_hub_ros": {
+      "trials_completed": 1,
+      "trials": [
+        484.867
+      ],
+      "mean_total_sec": 484.867,
+      "std_total_sec": 0.0
+    },
+    "iw_hub_ros_01": {
+      "trials_completed": 1,
+      "trials": [
+        484.867
+      ],
+      "mean_total_sec": 484.867,
+      "std_total_sec": 0.0
+    }
+  },
+  "failed_trials": []
+}

@@ -1,0 +1,43 @@
+{
+  "status": "completed",
+  "updated_ros_time_sec": 4789.584,
+  "robot_namespace": "iw_hub_ros",
+  "target_pallet": "PalletBin_B_02",
+  "blocker_pallet": "PalletBin_B_01",
+  "durations": {
+    "digging_time_sec": 68.4,
+    "relocate_time_sec": 21.15,
+    "total_time_sec": 205.584,
+    "amr1_nav2_total_sec": 37.7
+  },
+  "events": {
+    "amr1_move_start_time": 4584.0,
+    "amr1_first_pre_dock_arrival_time": 4609.4,
+    "amr1_digging_start_time": 4609.4,
+    "amr1_target_returned_pre_dock_with_load_time": 4677.8,
+    "amr1_blocker_wait_arrival_time": 4635.3,
+    "amr1_move_to_relocation_start_time": 4726.2,
+    "amr1_relocation_placed_time": 4747.35,
+    "amr1_home_arrival_time": null,
+    "final_delivery_time": 4789.584,
+    "state_ALIGNING_TO_BLOCKER_WAIT": 4625.6,
+    "state_ALIGNING_TO_BLOCKER_WAIT_PICKUP": 4705.7,
+    "state_ALIGNING_TO_TARGET_WAIT": 4677.8,
+    "state_ALIGNING_TO_TARGET_WAIT_PICKUP": 4755.1,
+    "state_COMPLETED": 4789.584,
+    "state_DIGGING": 4609.4,
+    "state_LIFTING_UP": 4619.4,
+    "state_LOWERING": 4642.8,
+    "state_MOVE_TO_PRE_DOCK": 4583.0,
+    "state_MOVE_TO_RELOCATION": 4720.95,
+    "state_MOVE_TO_TARGET_WAIT_POSE": 4758.4,
+    "state_MOVING_TO_BLOCKER_WAIT": 4629.5,
+    "state_MOVING_TO_PACKING": 4771.75,
+    "state_MOVING_TO_TARGET_WAIT": 4681.7,
+    "state_PACKING_FINALIZING": 4789.584,
+    "state_RELOCATING": 4727.2,
+    "state_RETURNING": 4648.35,
+    "state_TRANSPORTING": 4619.85,
+    "state_WAIT": 4635.3
+  }
+}

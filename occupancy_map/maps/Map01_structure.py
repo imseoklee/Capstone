@@ -12,7 +12,12 @@ OUTPUT_PATH = os.path.join(
     _CAPSTONE_ROOT, "occupancy_map", "maps", "Map01_prim_structure.txt"
 )
 KEYWORD = "PalletBin"
-EXTRA_TOP_LEVEL_PRIMS = ("/Root/PackingStation")
+# 접두어로 매칭한다 — PackingStation_01/_02 처럼 접미사가 붙은 배달지를 모두 담아야
+# 한다. 예전에는 콤마가 빠져 튜플이 아니라 문자열이었고, `path not in "<str>"` 이
+# 부분문자열 검사가 되어 "/Root/PackingStation_01" 이 통째로 스킵됐다. 그러면
+# prim_structure.txt 에서 배달지 줄이 사라져 플래너가 단일 좌표 fallback 으로
+# 떨어지고, 두 로봇이 같은 스테이션으로 몰린다.
+EXTRA_TOP_LEVEL_PREFIXES = ("/Root/PackingStation",)
 TOP_LEVEL_PREFIX = "/Root/"
 TOP_LEVEL_DEPTH = 2
 
@@ -23,7 +28,9 @@ cache = UsdGeom.XformCache(Usd.TimeCode.Default())
 with open(OUTPUT_PATH, "w", encoding="utf-8") as output_file:
     for prim in stage.Traverse():
         path = str(prim.GetPath())
-        if KEYWORD not in path and path not in EXTRA_TOP_LEVEL_PRIMS:
+        if KEYWORD not in path and not any(
+            path.startswith(prefix) for prefix in EXTRA_TOP_LEVEL_PREFIXES
+        ):
             continue
         if not path.startswith(TOP_LEVEL_PREFIX):
             continue

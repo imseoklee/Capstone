@@ -142,6 +142,32 @@ def load_named_prim_pose(structure_file: str, prim_path_query: str) -> Optional[
     return None
 
 
+def load_named_prims_by_prefix(structure_file: str, prefix: str) -> Dict[str, Pose3D]:
+    """prim_path 가 prefix 로 시작하는 항목을 전부 읽어 {prim_path: Pose3D} 로 준다.
+
+    load_named_prim_pose 는 완전일치라 "/Root/PackingStation" 으로 조회하면
+    "/Root/PackingStation_01" 이 절대 안 잡힌다. 배달지처럼 같은 접두어로
+    여러 개가 놓이는 prim 을 목록으로 받으려면 이쪽을 쓴다.
+    """
+    prims: Dict[str, Pose3D] = {}
+    path = Path(structure_file)
+    if not path.exists():
+        return prims
+
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        prim_path, _, position_text = line.partition("| position=")
+        prim_path = prim_path.strip()
+        if not prim_path.startswith(prefix):
+            continue
+        if not position_text:
+            continue
+        prims[prim_path] = parse_position(position_text.strip())
+    return prims
+
+
 def blocker_name_from_target(target_name: str) -> Optional[str]:
     if not target_name.endswith("_02"):
         return None

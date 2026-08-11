@@ -1,11 +1,27 @@
 amcl:
   ros__parameters:
     use_sim_time: True
-    alpha1: 0.2
-    alpha2: 0.2
-    alpha3: 0.2
-    alpha4: 0.2
-    alpha5: 0.2
+    # ★ 2026-07-31: 0.2(nav2 기본) → 0.05. AMCL 오도메트리 모션모델의 잡음 계수다.
+    # 클수록 "오도메트리를 못 믿는다"는 뜻이라 파티클을 크게 흩뿌린다.
+    #
+    # 실측 근거(One_AMR, alpha=0.2): trial 2 주행 중 필터가 붕괴했다.
+    #   t=278.22  cov_xx 0.0095 → 0.0286 (3배)          ← 최초 이상
+    #   t=279.22  cov_yy 0.0068 → 0.3810 (56배)
+    #   t=279.32  파티클 501 → 2000(상한) 포화, spread 0.62 m
+    #   t=280.60  AMCL 추정 위치가 2.62 m/s 로 점프 (로봇 최고속도 1.0 m/s)
+    # 그 뒤 추정치가 y=1.31 ↔ y=4.86 두 해를 왕복했다. 두 해의 간격 3.55 m 는
+    # 팔레트 행 반복 주기와 맞아떨어진다 = 반복 구조에서의 오정합(perceptual aliasing).
+    # 대칭 해로 건너뛰려면 파티클이 그만큼 흩어져야 하는데, alpha 가 크면 매 스텝
+    # 흩뿌리는 양이 커서 그 도약이 쉬워진다.
+    #
+    # Isaac Sim 의 휠 오도메트리는 실제 로봇보다 훨씬 정확하므로 0.2 는 과도하다.
+    # 우선 4배 낮춘 0.05 로 시작한다. 그래도 발산하면 0.02 까지 내려본다.
+    # 반대로 너무 낮추면 실제 오도메트리 오차(도킹 중 휠 슬립 등)를 필터가 못 따라간다.
+    alpha1: 0.05
+    alpha2: 0.05
+    alpha3: 0.05
+    alpha4: 0.05
+    alpha5: 0.05
     base_frame_id: "base_link"
     beam_skip_distance: 0.5
     beam_skip_error_threshold: 0.9
@@ -25,14 +41,41 @@ amcl:
     pf_z: 0.99
     recovery_alpha_fast: 0.0
     recovery_alpha_slow: 0.0
-    resample_interval: 1
+    # ★ 2026-08-03: 1 → 3.
+    # AMCL 한 번의 갱신은 (1)파티클 이동 (2)스캔으로 가중치 계산 (3)리샘플링
+    # 세 단계다. 이 값은 **(3)만** 건너뛴다 — (2)는 계속 update_min_d(0.01 m)
+    # 마다 실행되므로 **도킹 정밀도에는 영향이 없다**(위치 보정 주기 그대로).
+    #
+    # 리샘플링은 가중치 낮은 파티클을 '버린다'. 버려진 가설은 돌아오지 않는데,
+    # 1 m 주행에 100회씩(0.01 m 간격) 버리고 있었다. 실측(30회, 8.2만 샘플):
+    #   파티클이 하한 501 인 시간 84.3%, spread 중앙 0.060 m
+    # = 다른 가설을 사실상 하나도 안 들고 있는 상태. 창고는 팔레트 행이 3.55 m
+    # 주기로 반복돼 옆 행 스캔도 그럴듯하게 맞으므로, 한번 잘못 수렴하면 되돌릴
+    # 수단이 없다(실측: 30회 중 발산 4건, 최악 cov 7.5e11).
+    #
+    # 한계: 이 값은 '가설이 한 프레임에 영구 소멸하는 것'만 늦춘다. 3 cm 사이
+    # 스캔은 거의 같아 가중치가 같은 방향으로 쏠리므로(weight degeneracy) 단독
+    # 효과는 제한적이다. 사라진 가설을 **되살리는** 것은 recovery_alpha 의 몫인데
+    # 그쪽은 pose 흔들림으로 도킹에 영향을 줄 수 있어 아직 켜지 않았다.
+    resample_interval: 3
     robot_model_type: "nav2_amcl::DifferentialMotionModel"
     save_pose_rate: 0.5
     sigma_hit: 0.2
     tf_broadcast: true
     transform_tolerance: 1.0
     update_min_a: 0.0087266   # 0.5° 마다 필터 갱신·발행 (미세 회전 조정용, 기존 0.1≈5.7°)
-    update_min_d: 0.01        # 1cm 마다 필터 갱신·발행 (기존 0.05)
+    # ★ 2026-08-03: 0.01 → 0.02 (두 프로젝트 통일).
+    # 이 값마다 필터가 갱신되고, 갱신 때마다(resample_interval 배수로) 리샘플링이
+    # 돌아 가중치 낮은 파티클을 버린다. 버려진 가설은 돌아오지 않는다.
+    # 0.01 이면 1 m 주행에 100회 갱신 — 실측(30회, 8.2만 샘플)에서 파티클이
+    # 하한 501 인 시간이 84.3%, spread 중앙 0.060 m 로, 다른 가설을 사실상
+    # 하나도 안 든 상태였다. 그 결과 30회 중 4회 발산(최악 cov 7.5e11).
+    # 0.02 + resample_interval 3 이면 1 m 당 리샘플링 33회로, 0.01+1(100회)의
+    # 1/3 이다.
+    # 트레이드오프: 도킹 중 pose 보정 주기가 2배 성겨진다. 정밀 도킹 품질을
+    # 확인하고, 나빠지면 0.01 로 되돌리되 그때는 발산 대책(recovery_alpha 등)을
+    # 함께 넣어야 한다.
+    update_min_d: 0.02        # 1cm 마다 필터 갱신·발행 (기존 0.05)
     z_hit: 0.5
     z_max: 0.05
     z_rand: 0.5
@@ -148,7 +191,13 @@ controller_server:
     FollowPath:
       plugin: "dwb_core::DWBLocalPlanner"
       debug_trajectory_details: True
-      min_vel_x: 0.25
+      # ★ 2026-08-03: 0.25 → 0.0. v4_2 와 실험 조건을 맞추기 위한 동반 변경.
+      # 0 이 아니면 DWB 가 vx=0 을 샘플링조차 못 해 (1) 제자리 회전 불가 → 목표 근처에서
+      # 궤도 이탈, (2) 정지 명령 불가 → StoppedGoalChecker 가 도착 판정을 못 한다.
+      # v4_2 실측: 25 초 동안 0.68 m 접근, 누적 회전 1005°, 경로효율 10.3%.
+      # min_speed_xy 는 0.25 로 둔다 — min_speed_theta=0.0 이라 그 필터는 무효다
+      # (nav2 Jazzy kinematic_parameters.hpp:99-101 의 거부 조건이 4항 AND).
+      min_vel_x: 0.0
       min_vel_y: 0.0
       max_vel_x: 1.0
       max_vel_y: 0.0
@@ -175,7 +224,12 @@ controller_server:
       stateful: True
       critics: ["Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
       BaseObstacle.scale: 0.02
-      PathAlign.scale: 2.0
+      # 2.0 → 0.0. PathAlign 은 로봇 코를 경로 방향에 맞추라고 보상하는데, 전역
+      # 플래너가 NavFn(격자 기반, 방향 미고려)이라 목표 근처 경로점이 2~3 cm 간격으로
+      # 방향이 튄다. 그 튐을 따라가며 몸을 흔들면 StoppedGoalChecker 의
+      # rot_stopped_velocity 를 못 넘겨 도착 판정이 늦고 평균 속도도 떨어진다.
+      # 경로 추종은 PathDist 가 담당하므로 꺼도 경로를 이탈하지 않는다.
+      PathAlign.scale: 0.0
       PathAlign.forward_point_distance: 0.1
       GoalAlign.scale: 1.5
       GoalAlign.forward_point_distance: 0.1
@@ -207,7 +261,10 @@ local_costmap:
         plugin: "nav2_costmap_2d::InflationLayer"
         enabled: True
         cost_scaling_factor: 0.25
-        inflation_radius: 1.70
+        # ★ 2026-08-10: 1.70 → 0.80. 2대 실험(공유 오버레이 multi_robot_*_params)과
+        # 같은 값으로 맞춘다. 두 AMR 이 몸통 간격 0.23 m 로 마주 선 채 굳는 교착 때문에
+        # 낮췄고, 내접반경(padding 0.20 포함 = 0.60 m)보다는 커야 충돌 판정이 유지된다.
+        inflation_radius: 0.80
       front_rplidar_obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: True
@@ -285,7 +342,9 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 0.25
-        inflation_radius: 2.10
+        # ★ 2026-08-10: 2.10 → 1.00 (local 과 같은 비율). 내접반경(padding 0.30 포함
+        # = 0.70 m)보다 크다. 공유 오버레이 값과 동일하게 유지.
+        inflation_radius: 1.00
       always_send_full_costmap: True
   global_costmap_client:
     ros__parameters:

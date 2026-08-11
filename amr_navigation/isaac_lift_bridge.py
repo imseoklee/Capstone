@@ -44,7 +44,12 @@ ROBOT_PRIM_BY_NAMESPACE = {
     "iw_hub_ros_01": "/iw_hub_ROS_01",
 }
 
-HIGH_FRICTION_VALUE = 10000.0
+# 팔레트 물리 마찰. 10000 은 PhysX 통상 범위(0.5~1.5)를 1만 배 벗어난 값이라,
+# 포크가 팔레트에 들어간 상태에서 제자리 회전이 물리적으로 막힐 수 있다
+# (One_AMR lift_align 데드락 의심 원인).
+# **주의**: 이 상수가 USD 스테이지의 값을 런타임에 덮어쓴다. USD 만 고치면
+# 무효다 — 실측으로 확인했다(USD 를 50 으로 고쳤는데 로그에 계속 10000 이 찍혔다).
+HIGH_FRICTION_VALUE = 50.0
 PHYSICS_MATERIAL_PRIM_PATH = "/Root/Looks/CapstoneHighFrictionPhysics"
 PALLET_PRIM_PREFIX = "PalletBin_"
 # PackingStation prim 트리의 콜라이더를 끈다(AMR 이 배달 진입 시 부딪히지 않게).
@@ -53,6 +58,19 @@ PACKING_STATION_PRIM_KEYWORD = "PackingStation"
 # 배달로 숨긴(MakeInvisible) 팔레트는 콜라이더가 남아 AMR 과 충돌한다. 그래서 초기 pose
 # 기준 +X 로 크게 옮겨(그레이브야드) 경로에서 치운다(reset 시 초기 슬롯으로 복원).
 PALLET_GRAVEYARD_OFFSET_X = 1000.0
+# soft reset 은 물리가 도는 중에 팔레트를 텔레포트한다. 수백 초 동안 접촉 상태로 안정돼
+# 있던 팔레트를 authored 좌표로 되돌리면 미세 관통이 생기고, PhysX 가 그걸 한 스텝에
+# 밀어내면서 팔레트가 튕겨 날아간다. 대책 3종:
+#  (1) 실제로 움직인 팔레트만 되돌린다(대부분은 제자리이므로 건드릴 이유가 없다).
+PALLET_RESTORE_POSITION_EPSILON = 0.05
+#  (2) 되돌린 팔레트는 몇 프레임 동안 매 스텝 위치·속도를 재고정해 충격을 흡수한다.
+# ★ 2026-07-31: 20 → 40 (v4_2 와 동일). 리셋 때 되돌린 팔레트를 다시 고정해두는
+# 프레임 수. 길수록 PhysX 가 관통을 천천히 풀어 튐이 준다. GUI 관찰에서 2회차
+# 시작 직후 팔레트가 날아다녔고, 리셋 로그상 되돌린 팔레트가 4개가 아니라 7~11개
+# (직전 회차에 로봇이 팔레트 열을 들이받아 밀려난 것)라 부하가 컸다.
+PALLET_RESETTLE_FRAMES = 40
+#  (3) 그래도 남는 관통은 depenetration 속도를 캡해 천천히 풀리게 한다.
+PALLET_MAX_DEPENETRATION_VELOCITY = 0.5
 
 # === Decorative-collision policy (CPU physics reduction) ===
 # Headless was CPU-physics-bound (kit ~511% CPU); some warehouse meshes fail GPU
@@ -174,6 +192,9 @@ ROBOT_SPAWN_Z = 0.08  # Map01_robot_structure.txt 의 로봇 z
 # 팔레트·lift 전부, 텔레포트 아티팩트/튕김 없음). Play 후 물리 씬·dc 핸들이 재빌드되므로,
 # 이 프레임 수만큼 기다린 뒤 dc 핸들을 재획득하고 lift0 + reset_state 를 기록한다.
 RESET_REINIT_FRAMES = 20
+# 물리 콜백 안에서 stop() 직후 같은 프레임에 play() 하면 무시된다. app-update 스트림으로
+# 이 프레임 수만큼 지연 후 play() 를 호출해야 확실히 재생된다(자동 Play).
+RESET_PLAY_DELAY_FRAMES = 4
 BRIDGE_LOG_PATH = os.path.join(_CAPSTONE_ROOT, "isaac_lift_bridge_log")
 LIFT_JOINT_NAME = "lift_joint"
 POLL_INTERVAL = 1
@@ -182,6 +203,13 @@ POLL_INTERVAL = 1
 # 올릴 때(raise)와 내릴 때(lower)를 따로 둔다. 내릴 때 포크가 빠르게 내려가면
 # 팔레트가 포크에서 미끄러지며 틀어지므로, 내릴 때는 더 길게(더 천천히) 램프한다.
 LIFT_RAMP_DURATION_SEC = 0.5        # 올릴 때(raise) — v4_2 값. 텔레포트+SDF 조합에선 이 값이 안정
+# ★ 2026-08-10: articulation 핸들이 stale 해지면 get_dof_position 이 예외 없이 NaN 을
+# 돌려준다. 그 NaN 이 lift_state.json 으로 나가면 플래너의 리프트 완료 판정이 영영
+# 성립하지 않아 로봇이 출발조차 못 한다(2026-08-09 실측: 7회 연속 타임아웃, 약 5시간).
+# 이 횟수만큼 연속으로 NaN 이면 articulation 을 다시 잡는다.
+LIFT_NAN_REBIND_STREAK = 10
+# 재바인딩 재시도 간격(sim 초). 매 물리 스텝 시도하면 루프가 느려진다.
+LIFT_NAN_REBIND_COOLDOWN_SEC = 2.0
 # 내릴 때(lower)는 높이에 따라 속도를 나눈다(2-구간 프로파일):
 #   - 0.04 ~ 0.005 : 팔레트가 포크에 닿아 함께 내려오다 바닥에 안착하는 구간(안착 완료
 #                    판정 임계 0.005 까지 포함) → '매우 조심히' 내린다. 여기서 빠르면
@@ -192,7 +220,7 @@ LIFT_RAMP_DURATION_SEC = 0.5        # 올릴 때(raise) — v4_2 값. 텔레포�
 # 구간을 0.015→0.005 로 넓혔으므로, 같은 속도(≈0.008 m/s)를 유지하려 SLOW_DURATION 도
 # 6.0→8.0 으로 늘렸다(거리 0.025→0.035 비례).
 LIFT_LOWER_SLOW_ZONE_BOTTOM = 0.005   # 이 높이까지가 '매우 조심히' 접촉 구간
-LIFT_LOWER_SLOW_DURATION_SEC = 8.0    # 접촉 구간(start→0.005) 하강 시간(길수록 더 천천히)
+LIFT_LOWER_SLOW_DURATION_SEC = 3.5    # 접촉 구간(start→0.005) 하강 시간. 8.0 은 회차가 너무 길어져 3.5 로 시작.
 LIFT_LOWER_FAST_DURATION_SEC = 1.0    # 분리 구간(0.005→target) 하강 시간(거리 짧아 1.0s 충분)
 # 하강 시작 전 dwell(초): lower 명령을 받으면 곧바로 내리지 않고, 이 시간 동안 start
 # 높이(0.04)를 그대로 '가만히' 유지한다. 직전 이동/lift-up 전이로 팔레트에 남아 있던
@@ -222,7 +250,18 @@ PERF_RENDERING_DT = 1.0 / 30.0
 # async rendering ON: 렌더를 시뮬(물리) 스레드에서 분리 → 물리가 렌더를 안
 # 기다리고 진행하므로 RTF가 오름. 도킹 물리에는 영향 없음(렌더만 분리). 대신
 # viewport가 약간 끊기거나 tearing이 생길 수 있음. CPU/렌더 병목 완화용.
-PERF_ASYNC_RENDERING = True
+# headless 에서는 이 값이 RTX 라이다를 죽인다(v4_2 실측). 뷰포트라는 렌더 소비자가
+# 없는 상태에서 렌더를 시뮬 스레드와 분리하면 렌더 패스가 굶고, 라이다는 그
+# 파이프라인 위에 있어 함께 멈춘다 → AMCL 이 map->odom 을 못 잡아 Nav2 가
+# "Invalid frame ID map" 만 반복한다. lowLatency 만 꺼도 동일하게 죽는 것까지
+# 확인했다(asyncRendering 자체가 원인).
+# GUI 는 뷰포트가 렌더를 계속 소비하므로 True 가 RTF 에 이득이다.
+# run_isaac_headless.py 가 CAPSTONE_ASYNC_RENDERING=0 을 넣어 headless 에서만 끈다.
+PERF_ASYNC_RENDERING = os.environ.get("CAPSTONE_ASYNC_RENDERING", "1") not in (
+    "0",
+    "false",
+    "False",
+)
 # 스테레오 RGB 카메라 끄기. One-AMR 시나리오는 카메라가 필요 없고 RTX 렌더/ROS
 # 퍼블리시 비용만 늘리므로 끈다(True). _apply_camera_render_policy()는 camera
 # helper 노드/카메라 prim(stereo/hawk/camera)만 비활성화하고 'lidar'/'laser' 가
@@ -264,6 +303,9 @@ class LiftBridgeRuntime:
         self._ramp_start_positions = {namespace: 0.0 for namespace in ROBOT_PRIM_BY_NAMESPACE}
         self._ramp_start_times = {namespace: 0.0 for namespace in ROBOT_PRIM_BY_NAMESPACE}
         self._last_logged_targets = {namespace: None for namespace in ROBOT_PRIM_BY_NAMESPACE}
+        # NaN 워치독 상태: 연속 NaN 횟수 / 마지막 재바인딩 시각.
+        self._nan_position_streak = {namespace: 0 for namespace in ROBOT_PRIM_BY_NAMESPACE}
+        self._last_rebind_time = {}
         # 하강 중 마찰 전환용: friction attr 핸들 캐시 + 현재 적용 상태(None=미설정).
         self._high_friction_static_attr = None
         self._high_friction_dynamic_attr = None
@@ -282,10 +324,22 @@ class LiftBridgeRuntime:
         self._deleted_pallet_prim_paths = set()
         self._last_reset_seq = None
         self._last_reset_mtime = self._get_reset_mtime()
-        # Stop/Play 리셋 후처리: play 후 dc 재획득·lift0·reset_state 를 몇 프레임 뒤에 한다.
+        # 리셋 후처리: 물리가 몇 프레임 안정된 뒤 lift0·reset_state 를 기록한다.
         self._pending_reset_seq = None
         self._reset_reinit_countdown = 0
+        # Stop→Play 후 dynamic_control 핸들을 다시 잡기까지 남은 프레임.
+        # 0 이면 예약 없음. Play 이벤트에서 세팅하고 물리 스텝에서 소비한다.
+        self._play_reinit_countdown = 0
+        # soft reset(타임라인 미조작)이면 dc 핸들이 살아 있으므로 재획득을 건너뛴다.
+        self._reset_is_soft = False
+        # 리셋에서 되돌린 팔레트 — 안정될 때까지 매 스텝 재고정할 대상.
+        self._resettle_pallet_paths = []
+        # stop 후 지연 play 대기(app-update 스트림에서 처리 — 물리 콜백 재진입 회피).
+        self._pending_play_seq = None
+        self._reset_play_countdown = 0
+        self._app_update_subscription = None
         # 반복 실험 reset 시 팔레트를 초기 좌표로 되돌리기 위한 prim_structure 파싱.
+        self._pallet_initial_rotations: dict = {}
         self._pallet_initial_poses = self._load_pallet_initial_poses()
         self._timeline_subscription = None
         self._step_count = 0
@@ -294,6 +348,8 @@ class LiftBridgeRuntime:
         # Performance settings must land BEFORE the user presses Play — GPU
         # dynamics in particular only takes effect on the next sim start.
         self._apply_performance_settings()
+        # 팔레트 depenetration 캡도 Play 전에 authored 되어야 물리 씬 빌드 때 반영된다.
+        self._apply_pallet_depenetration_cap()
         self._init_dynamic_control()
         self._write_state({namespace: 0.0 for namespace in ROBOT_PRIM_BY_NAMESPACE})
         self._subscribe_timeline_events()
@@ -310,12 +366,28 @@ class LiftBridgeRuntime:
         self._physx_subscription = _physx.get_physx_interface().subscribe_physics_step_events(
             self._on_physics_step
         )
+        # reset 시 stop 후 play 를 물리 콜백 밖(app-update)에서 지연 호출하기 위한 구독.
+        # app-update 는 timeline 이 멈춰 있어도 매 프레임 발생하므로 자동 재생을 보장한다.
+        try:
+            import omni.kit.app
+            self._app_update_subscription = (
+                omni.kit.app.get_app()
+                .get_update_event_stream()
+                .create_subscription_to_pop(
+                    self._on_app_update, name="lift_bridge_reset_play"
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            _emit_bridge_log(
+                f"[WARN] app-update 구독 실패 → reset 자동 Play 비활성: {exc}"
+            )
         _emit_bridge_log("[INFO] Isaac Sim file lift bridge started.")
 
     def shutdown(self) -> None:
         self._restore_previous_target_highlight()
         self._timeline_subscription = None
         self._physx_subscription = None
+        self._app_update_subscription = None
         self._dc = None
 
     def _apply_performance_settings(self) -> None:
@@ -446,6 +518,20 @@ class LiftBridgeRuntime:
                 _emit_bridge_log("[PERF] Async rendering ON (render decoupled from sim thread).")
             except Exception as exc:  # pragma: no cover - Isaac Sim only
                 _emit_bridge_log(f"[PERF][WARN] Failed to enable async rendering: {exc}")
+        else:
+            # 명시적으로 OFF 로 되돌린다. 브리지가 두 번 실행되는 경우(headless
+            # 런처는 Play 전후로 실행한다) 1차가 켜 둔 값이 남아 있기 때문이다.
+            try:
+                if carb is not None:
+                    settings = carb.settings.get_settings()
+                    settings.set_bool("/app/asyncRendering", False)
+                    settings.set_bool("/app/asyncRenderingLowLatency", False)
+                _emit_bridge_log(
+                    "[PERF] Async rendering OFF (CAPSTONE_ASYNC_RENDERING=0). "
+                    "렌더가 시뮬 스레드와 동기 → RTX 라이다 스캔 유지 목적."
+                )
+            except Exception as exc:  # pragma: no cover - Isaac Sim only
+                _emit_bridge_log(f"[PERF][WARN] Failed to disable async rendering: {exc}")
 
         if PERF_LOWER_RTX_QUALITY:
             try:
@@ -869,6 +955,19 @@ class LiftBridgeRuntime:
             self._restore_all_pallet_visibility()
         elif event_type == int(omni.timeline.TimelineEventType.PLAY):
             _emit_bridge_log("[INFO] Isaac Sim timeline started. Waiting for a fresh target pallet command.")
+            # ★ 2026-08-02: Stop 은 물리 씬을 재빌드해 dynamic_control 핸들을 전부
+            # 무효화한다. 마찰·콜라이더·하이라이트는 아래에서 Play 마다 재적용하면서
+            # **관절 핸들만 빠져 있었다.** 그러면 리프트 명령이 조용히 무시된다 —
+            # set_dof_position 은 try/except 로 삼켜지고 get_dof_position 은 0.0 을
+            # 돌려주어, 플래너는 'current=0.0000 target=0.0400' 만 반복하다 타임아웃
+            # 하고 **팔레트를 안 든 채 미션을 계속한다**(로그만 보면 정상으로 보인다).
+            # 실측(08-02): 재실행 후 'Bound ... lift joint' 0건, ERROR/WARN 도 0건 —
+            # 재획득을 시도조차 안 해 실패 기록이 남을 자리가 없었다.
+            #
+            # 즉시 호출하지 않는 이유: Play 직후엔 물리 씬이 아직 준비되지 않아
+            # 획득이 실패할 수 있고, 그러면 멀쩡한 핸들을 무효한 것으로 덮어쓴다.
+            # 리셋 경로가 이미 쓰는 것과 같은 지연(RESET_REINIT_FRAMES)을 재사용한다.
+            self._play_reinit_countdown = RESET_REINIT_FRAMES
             # Stop 이 stage 를 authored 상태로 리셋하면 런타임에 적용했던 휠/lift 마찰
             # 바인딩이 날아가 pre_dock 제자리 회전이 안 됨. 매 Play 마다 재적용해서
             # Stop→Play 이후에도 마찰(휠 저마찰 + lift/pallet 고마찰)이 유지되게 한다.
@@ -887,6 +986,11 @@ class LiftBridgeRuntime:
             # early-return 에 걸려 하이라이트가 영영 안 뜨는 버그가 있었다.
             self._last_target_visual_mtime = None
             self._last_target_visual_cmd = None
+            # pallet_delete 도 같은 이유로 리셋해야 한다. Stop/Play(반복 실험 회차 전환)
+            # 후 다음 회차가 같은 팔레트를 배달·삭제할 때, dedup(_last_pallet_delete_cmd)이
+            # 직전 회차 값을 물고 있으면 "이미 처리됨"으로 스킵돼 팔레트가 안 사라진다.
+            # 이 함수가 delete 파일 clear + dedup(mtime/cmd) 리셋을 한다.
+            self._reset_pallet_delete_command_file()
 
     def _log_startup_status(self) -> None:
         _emit_bridge_log("[INFO] Lift bridge connection status:")
@@ -1266,26 +1370,78 @@ class LiftBridgeRuntime:
         except (FileNotFoundError, json.JSONDecodeError, ValueError):
             return
         seq = data.get("seq")
-        if seq is None or seq == self._last_reset_seq:
+        if seq is None:
             return
-        self._last_reset_seq = seq
-        # Stop/Play 네이티브 리셋: PhysX 가 모든 prim(로봇·팔레트·lift)을 authored 초기
-        # 상태로 되돌린다. 텔레포트 아티팩트(튕김)도, RigidBody 토글 크래시도 없다. 또
-        # _stabilize_pallet_contacts 의 maxDepenVel 캡이 이때(Play) 활성화된다. STOP
-        # 핸들러가 팔레트 가시성 복원, PLAY 핸들러가 friction/packing/highlight 재적용.
-        # reset_cmd 의 poses 는 authored 위치와 동일하므로 무시한다.
-        try:
-            timeline = omni.timeline.get_timeline_interface()
-            timeline.stop()
-            timeline.play()
+        if seq == self._last_reset_seq:
+            # 파일 mtime 이 바뀌었는데(위 가드 통과) seq 가 같다 = coordinator 가
+            # 재시작해 seq 를 1부터 다시 센 경우다. 예전에는 조용히 return 해서
+            # 회차 리셋이 통째로 누락됐고 로그조차 안 남아 추적이 불가능했다.
+            # mtime 가드가 같은 쓰기의 중복 처리를 이미 막으므로 여기서는 수행한다.
             _emit_bridge_log(
-                f"[INFO] Reset seq={seq}: timeline Stop->Play (native reset to authored initial)."
+                f"[WARN] Reset seq={seq} repeats the last processed seq "
+                f"(coordinator likely restarted). Executing the reset anyway."
+            )
+        self._last_reset_seq = seq
+        self._soft_reset(seq, data.get("poses"))
+
+    def _soft_reset(self, seq, poses) -> None:
+        """타임라인을 건드리지 않는 회차 리셋.
+
+        예전에는 timeline Stop→Play 로 스테이지를 authored 상태로 네이티브 리셋했다.
+        그런데 Stop→Play 는 Isaac 의 **sim time 을 0 으로 되돌린다**. use_sim_time 으로
+        도는 Nav2/AMCL/RViz/peer 노드의 tf2 버퍼에는 직전 회차(수백 초) 데이터가 최신으로
+        남아 있어, 0 부터 다시 오는 새 TF 가 전부 TF_OLD_DATA 로 거부된다 → AMCL 이 갱신을
+        멈추고 다음 회차에서 AMR 이 기동하지 않는다.
+
+        그래서 타임라인은 재생 상태로 두고(=sim time 단조 증가), Stop 이 되돌려주던 것들을
+        직접 수행한다: 팔레트 가시성·좌표 복원, 로봇 초기위치 teleport, lift 0,
+        하이라이트/삭제 dedup 초기화. 회차 종료 시 AMR 은 이미 초기위치에 서 있으므로
+        teleport 는 사실상 미세 보정이라 튕김이 생기지 않는다.
+        """
+        self._restore_all_pallet_visibility()
+        # 실제로 옮겨진 팔레트만 되돌리고, 그 목록은 아래 재고정 창에서 계속 붙잡는다.
+        self._resettle_pallet_paths = self._restore_pallet_positions()
+        moved = 0
+        for namespace, pose in (poses or {}).items():
+            try:
+                x, y, yaw = float(pose[0]), float(pose[1]), float(pose[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if self._teleport_robot(namespace, x, y, yaw):
+                moved += 1
+        # Play 핸들러가 해주던 세션 상태 초기화를 직접 수행(하이라이트 재적용 + 같은
+        # 팔레트를 다음 회차에 다시 삭제할 수 있도록 dedup 해제).
+        self._clear_stale_target_highlights()
+        self._last_target_visual_mtime = None
+        self._last_target_visual_cmd = None
+        self._reset_pallet_delete_command_file()
+        _emit_bridge_log(
+            f"[INFO] Reset seq={seq}: soft reset (timeline untouched, sim time preserved) — "
+            f"pallets restored, {moved} robot(s) teleported."
+        )
+        # 물리가 몇 프레임 안정된 뒤 lift0 + reset_state(done_seq) 를 기록한다.
+        self._reset_is_soft = True
+        self._pending_reset_seq = seq
+        self._reset_reinit_countdown = max(RESET_REINIT_FRAMES, PALLET_RESETTLE_FRAMES)
+
+    def _on_app_update(self, _event) -> None:
+        """stop 후 몇 app-update 프레임 뒤 play() 를 호출한다(물리 콜백 밖이라 안정적으로 재생).
+        play 후 물리 재개 → _on_physics_step 의 _pending_reset_seq 후처리로 dc 재획득."""
+        if self._pending_play_seq is None:
+            return
+        self._reset_play_countdown -= 1
+        if self._reset_play_countdown > 0:
+            return
+        seq = self._pending_play_seq
+        self._pending_play_seq = None
+        try:
+            omni.timeline.get_timeline_interface().play()
+            _emit_bridge_log(
+                f"[INFO] Reset seq={seq}: timeline Play (deferred after Stop)."
             )
         except Exception as exc:  # noqa: BLE001
-            _emit_bridge_log(f"[WARN] Reset seq={seq} stop/play failed: {exc}")
-        # Stop/Play 후 물리 씬·dc 핸들이 재빌드되어 stale 하다. 지금 바로 재획득하면 sim
-        # 재시작 직후라 안 잡히므로, 몇 프레임 뒤 _on_physics_step 에서 재획득 + lift0 +
-        # reset_state 를 기록한다.
+            _emit_bridge_log(f"[WARN] Reset seq={seq} deferred play failed: {exc}")
+        # play 후 물리 씬·dc 핸들 재빌드 → 몇 프레임 뒤 재획득 + lift0 + reset_state.
         self._pending_reset_seq = seq
         self._reset_reinit_countdown = RESET_REINIT_FRAMES
 
@@ -1317,7 +1473,100 @@ class LiftBridgeRuntime:
             return False
 
     def _load_pallet_initial_poses(self):
-        """prim_structure.txt 에서 PalletBin_* 초기 좌표를 읽는다."""
+        """PalletBin_* 의 authored 초기 좌표. **USD 스테이지가 1순위**, txt 는 fallback.
+
+        예전에는 Map01_prim_structure.txt 만 읽었는데, USD 를 편집한 뒤 이 파일을
+        재생성하지 않으면 좌표가 어긋난다. 그러면 회차 리셋마다 팔레트를 **엉뚱한 위치로**
+        텔레포트해 선반·이웃 팔레트에 박히고, PhysX 가 그 관통을 밀어내면서 팔레트가
+        날아간다(1회차는 멀쩡한데 리셋 순간에만 튀는 증상).
+
+        이 프로젝트는 PERF_DISABLE_PHYSICS_USD_WRITEBACK=True 라 물리 결과가 USD 로
+        되쓰이지 않는다 → USD transform 은 시뮬레이션 상태와 무관하게 항상 authored 원본을
+        유지하므로 리셋 목표로 가장 정확하다.
+        """
+        poses = self._load_pallet_initial_poses_from_stage()
+        if poses:
+            return poses
+        _emit_bridge_log(
+            "[WARN] Could not read pallet poses from the USD stage; "
+            "falling back to Map01_prim_structure.txt (may be stale)."
+        )
+        return self._load_pallet_initial_poses_from_file()
+
+    @staticmethod
+    def _safe_quaternion(matrix):
+        """월드 행렬에서 (x, y, z, w) 쿼터니언을 뽑되, 유효할 때만 돌려준다.
+
+        스케일·시어가 섞인 행렬에서 뽑은 쿼터니언은 정규화가 어긋나고, PhysX 는 그런
+        pose 를 거부한다. 단위(identity)와 사실상 같으면 None 을 돌려 호출부가 기본값을
+        쓰게 한다 — 굳이 저장할 이유가 없다.
+        """
+        try:
+            quat = matrix.RemoveScaleShear().ExtractRotationQuat()
+        except Exception:  # noqa: BLE001
+            try:
+                quat = matrix.ExtractRotationQuat()
+            except Exception:  # noqa: BLE001
+                return None
+        try:
+            imaginary = quat.GetImaginary()
+            x, y, z = float(imaginary[0]), float(imaginary[1]), float(imaginary[2])
+            w = float(quat.GetReal())
+        except Exception:  # noqa: BLE001
+            return None
+        norm = math.sqrt(x * x + y * y + z * z + w * w)
+        if not math.isfinite(norm) or norm < 1e-9:
+            return None
+        x, y, z, w = x / norm, y / norm, z / norm, w / norm
+        if abs(abs(w) - 1.0) < 1e-6:
+            return None  # 사실상 단위 회전 → 기본값 사용
+        return (x, y, z, w)
+
+    def _load_pallet_initial_poses_from_stage(self):
+        """스테이지를 순회하며 PalletBin_* rigid body 의 authored 월드 좌표를 읽는다."""
+        poses = {}
+        stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return poses
+        try:
+            from pxr import Usd
+
+            time_code = Usd.TimeCode.Default()
+        except Exception:  # noqa: BLE001
+            return poses
+        for prim in stage.Traverse():
+            if not prim.GetName().startswith(PALLET_PRIM_PREFIX):
+                continue
+            if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                continue
+            try:
+                matrix = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(time_code)
+                translation = matrix.ExtractTranslation()
+                prim_path = str(prim.GetPath())
+                poses[prim_path] = (
+                    float(translation[0]),
+                    float(translation[1]),
+                    float(translation[2]),
+                )
+                # 회전도 같이 잡아둔다. 단위 쿼터니언으로 강제하면 회전이 authored 된
+                # 팔레트가 되돌릴 때마다 자세가 틀어진다.
+                # 단, 추출값을 **검증 없이 쓰면 안 된다**: 정규화가 어긋난 쿼터니언을 넘기면
+                # PhysX 가 setGlobalPose 를 통째로 거부하고("pose is not valid"), 그러면
+                # 팔레트가 아예 복원되지 않는다(배달된 팔레트가 graveyard 에 남는다).
+                rotation = self._safe_quaternion(matrix)
+                if rotation is not None:
+                    self._pallet_initial_rotations[prim_path] = rotation
+            except Exception:  # noqa: BLE001
+                continue
+        if poses:
+            _emit_bridge_log(
+                "[INFO] Loaded authored poses for %d pallet(s) from the USD stage."
+                % len(poses)
+            )
+        return poses
+
+    def _load_pallet_initial_poses_from_file(self):
+        """prim_structure.txt fallback (USD 스테이지를 못 읽을 때만)."""
         poses = {}
         path = os.path.join(
             _CAPSTONE_ROOT, "occupancy_map", "maps", "Map01_prim_structure.txt"
@@ -1342,34 +1591,110 @@ class LiftBridgeRuntime:
             _emit_bridge_log(f"[WARN] Failed to load pallet initial poses: {exc}")
         return poses
 
-    def _restore_pallet_positions(self, log: bool = True) -> None:
-        """각 팔레트 rigid body 를 초기 좌표로 teleport(속도 0). settle 재고정 시 log=False."""
+    def _get_rigid_body_position(self, prim_path: str):
+        """팔레트 rigid body 의 현재 월드 좌표 (x, y, z). 실패하면 None."""
+        if self._dc is None:
+            return None
+        try:
+            rb = self._dc.get_rigid_body(prim_path)
+            if rb == 0:
+                return None
+            point = self._dc.get_rigid_body_pose(rb).p
+        except Exception:  # noqa: BLE001
+            return None
+        try:
+            return (float(point.x), float(point.y), float(point.z))
+        except AttributeError:
+            try:
+                return (float(point[0]), float(point[1]), float(point[2]))
+            except Exception:  # noqa: BLE001
+                return None
+
+    def _restore_pallet_positions(self, log: bool = True, only_paths=None) -> list:
+        """팔레트 rigid body 를 초기 좌표로 teleport(속도 0)하고 되돌린 목록을 반환한다.
+
+        only_paths 가 None 이면 **실제로 초기 위치에서 벗어난 팔레트만** 되돌린다. 물리가
+        도는 중(soft reset)에 제자리 팔레트까지 전부 스냅하면 미세 관통 → depenetration
+        임펄스로 팔레트가 날아가기 때문이다. only_paths 가 주어지면(재고정 단계) 그 목록을
+        조건 없이 다시 고정한다.
+        """
         if not self._pallet_initial_poses or self._dc is None:
-            return
+            return []
         try:
             from omni.isaac.dynamic_control import _dynamic_control
         except ImportError:
             try:
                 import omni.isaac.dynamic_control._dynamic_control as _dynamic_control
             except Exception:
-                return
-        restored = 0
+                return []
+        forced = None if only_paths is None else set(only_paths)
+        restored = []
+        skipped = 0
         for prim_path, (x, y, z) in self._pallet_initial_poses.items():
+            if forced is not None and prim_path not in forced:
+                continue
+            if forced is None:
+                current = self._get_rigid_body_position(prim_path)
+                if current is not None:
+                    drift = math.sqrt(
+                        (current[0] - x) ** 2
+                        + (current[1] - y) ** 2
+                        + (current[2] - z) ** 2
+                    )
+                    if drift <= PALLET_RESTORE_POSITION_EPSILON:
+                        skipped += 1
+                        continue
             try:
                 rb = self._dc.get_rigid_body(prim_path)
                 if rb == 0:
                     continue
                 tf = _dynamic_control.Transform()
                 tf.p = (float(x), float(y), float(z))
-                tf.r = (0.0, 0.0, 0.0, 1.0)
+                # 저작 회전을 그대로 되돌린다. 단위 쿼터니언으로 강제하면 회전이
+                # 있는 팔레트가 리셋마다 자세만 90° 틀어지며 이웃과 관통한다.
+                tf.r = self._pallet_initial_rotations.get(prim_path, (0.0, 0.0, 0.0, 1.0))
                 self._dc.set_rigid_body_pose(rb, tf)
                 self._dc.set_rigid_body_linear_velocity(rb, (0.0, 0.0, 0.0))
                 self._dc.set_rigid_body_angular_velocity(rb, (0.0, 0.0, 0.0))
-                restored += 1
+                restored.append(prim_path)
             except Exception:  # noqa: BLE001
                 continue
         if log:
-            _emit_bridge_log(f"[INFO] Restored {restored} pallet position(s) to initial.")
+            _emit_bridge_log(
+                "[INFO] Restored %d pallet position(s) to initial (%d already in place, untouched): %s"
+                % (len(restored), skipped, ", ".join(restored) if restored else "-")
+            )
+        return restored
+
+    def _apply_pallet_depenetration_cap(self) -> None:
+        """팔레트 rigid body 의 depenetration 속도를 캡한다.
+
+        soft reset teleport 로 남는 미세 관통을 PhysX 가 한 스텝에 무제한 속도로 밀어내면
+        팔레트가 날아간다. 캡을 걸면 같은 관통이 천천히 풀린다.
+        """
+        if PhysxSchema is None:
+            return
+        stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return
+        applied = 0
+        for prim in stage.Traverse():
+            if not prim.GetName().startswith(PALLET_PRIM_PREFIX):
+                continue
+            if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                continue
+            try:
+                api = PhysxSchema.PhysxRigidBodyAPI.Apply(prim)
+                api.CreateMaxDepenetrationVelocityAttr().Set(
+                    PALLET_MAX_DEPENETRATION_VELOCITY
+                )
+                applied += 1
+            except Exception:  # noqa: BLE001
+                continue
+        _emit_bridge_log(
+            "[INFO] Capped maxDepenetrationVelocity=%.2f m/s on %d pallet rigid body(s)."
+            % (PALLET_MAX_DEPENETRATION_VELOCITY, applied)
+        )
 
     def _write_reset_state(self, seq) -> None:
         try:
@@ -1531,9 +1856,86 @@ class LiftBridgeRuntime:
         if dof_handle is None or self._dc is None:
             return self._applied_targets.get(namespace, 0.0)
         try:
-            return float(self._dc.get_dof_position(dof_handle))
+            value = float(self._dc.get_dof_position(dof_handle))
         except Exception:
             return self._applied_targets.get(namespace, 0.0)
+        # ★ 2026-08-10: stale 핸들은 예외를 던지지 않고 **NaN 을 그대로 돌려준다**.
+        # 그 NaN 이 lift_state.json 에 실려 나가면 플래너의 리프트 완료 판정이 영영
+        # 성립하지 않아 로봇이 출발조차 못 한다. 실측(2026-08-09): 주문 6개 20회 실험
+        # 도중 articulation 이 끊겨 lift_state 가 {"iw_hub_ros": NaN, ...} 로 고정됐고,
+        # /cmd_vel 발행 0건 상태로 7회 연속 타임아웃(약 5시간)을 날렸다.
+        if not math.isfinite(value):
+            self._nan_position_streak[namespace] = (
+                self._nan_position_streak.get(namespace, 0) + 1
+            )
+            streak = self._nan_position_streak[namespace]
+            if streak in (1, LIFT_NAN_REBIND_STREAK):
+                _emit_bridge_log(
+                    f"[WARN] {namespace}: lift joint position is not finite "
+                    f"({value}) — the articulation handle went stale. streak={streak}"
+                )
+            if streak >= LIFT_NAN_REBIND_STREAK:
+                self._rebind_after_nan(namespace)
+            # 재바인딩이 성공하기 전까지는 마지막으로 적용한 목표값을 내보낸다.
+            # NaN 을 그대로 흘리는 것보다 낫다 — 플래너가 최소한 판정은 할 수 있다.
+            return self._applied_targets.get(namespace, 0.0)
+        self._nan_position_streak[namespace] = 0
+        return value
+
+    def _sanitize_lift_position(
+        self, namespace: str, value: float, fallback: float
+    ) -> float:
+        """NaN 이면 재바인딩을 걸고 fallback(현재 지령값)으로 대체한다.
+
+        NaN 을 그대로 흘리는 것보다 지령값을 내보내는 편이 낫다. 플래너는 최소한
+        완료 판정을 할 수 있고, 진짜 문제는 로그와 재바인딩으로 드러난다.
+        """
+        if math.isfinite(value):
+            self._nan_position_streak[namespace] = 0
+            return value
+        self._nan_position_streak[namespace] = (
+            self._nan_position_streak.get(namespace, 0) + 1
+        )
+        streak = self._nan_position_streak[namespace]
+        if streak == 1 or streak % LIFT_NAN_REBIND_STREAK == 0:
+            _emit_bridge_log(
+                f"[WARN] {namespace}: lift joint position is not finite ({value}) — "
+                f"articulation handle went stale. streak={streak}"
+            )
+        if streak >= LIFT_NAN_REBIND_STREAK:
+            self._rebind_after_nan(namespace)
+        return fallback
+
+    def _rebind_after_nan(self, namespace: str) -> None:
+        """NaN 이 이어지면 articulation/DOF 핸들을 다시 잡는다 (물리 스텝 안에서 호출)."""
+        now = self._sim_time
+        last = self._last_rebind_time.get(namespace)
+        if last is not None and (now - last) < LIFT_NAN_REBIND_COOLDOWN_SEC:
+            return   # 매 스텝 재바인딩을 시도하면 물리 루프가 느려진다
+        self._last_rebind_time[namespace] = now
+        prim_path = ROBOT_PRIM_BY_NAMESPACE.get(namespace)
+        if not prim_path or self._dc is None:
+            return
+        _emit_bridge_log(
+            f"[WARN] {namespace}: re-acquiring articulation {prim_path} after NaN lift "
+            f"position."
+        )
+        try:
+            art = self._dc.get_articulation(prim_path)
+            if art == 0:
+                _emit_bridge_log(f"[ERROR] {namespace}: re-acquire failed (articulation 0).")
+                return
+            self._dc.wake_up_articulation(art)
+            joint = self._dc.find_articulation_dof(art, LIFT_JOINT_NAME)
+            if joint == 0:
+                _emit_bridge_log(f"[ERROR] {namespace}: re-acquire found no {LIFT_JOINT_NAME}.")
+                return
+            self._articulations[namespace] = art
+            self._joints[namespace] = joint
+            self._nan_position_streak[namespace] = 0
+            _emit_bridge_log(f"[INFO] {namespace}: articulation re-acquired, lift joint rebound.")
+        except Exception as exc:  # noqa: BLE001
+            _emit_bridge_log(f"[ERROR] {namespace}: re-acquire raised {exc}")
 
     @staticmethod
     def _smootherstep(a: float) -> float:
@@ -1548,21 +1950,45 @@ class LiftBridgeRuntime:
         return a * a * (3.0 - 2.0 * a)
 
     def _get_ramped_target(self, namespace: str) -> float:
-        # v4_2 방식: 단순 선형 램프로 목표를 서서히 이동. 실제 조인트는 _on_physics_step
-        # 의 텔레포트가 이 목표에 강제로 맞추므로 PD 접촉 진동(흔들림)이 없다. 올릴 때/
-        # 내릴 때 램프 시간만 따로 둔다(내릴 때 더 천천히 가능 — 텔레포트라 느려도 안전).
+        """지령 목표를 시간에 따라 서서히 이동시킨다(실제 조인트는 텔레포트로 추종).
+
+        ★ 2026-08-02: 하강을 **2구간**으로 나눈다. 예전에는 올릴 때·내릴 때 모두 단일
+        선형 램프 0.5초였고, LIFT_LOWER_SLOW_* 상수는 정의만 되어 있고 아무 데서도
+        읽지 않는 죽은 값이었다(주석엔 "접촉 구간을 8초에 걸쳐 조심히"라고 적혀 있었다).
+        그래서 실측 하강이 1.0초에 끝나고 로봇이 1.55초에 0.15→0.67 m/s 로 빠져나가,
+        마찰 50 으로 물린 팔레트가 끌리며 틀어졌다.
+
+          접촉 구간  start → SLOW_ZONE_BOTTOM : LIFT_LOWER_SLOW_DURATION_SEC
+                     (팔레트가 바닥에 닿아 하중이 옮겨가는 구간 — 여기가 느려야 한다)
+          분리 구간  SLOW_ZONE_BOTTOM → target : LIFT_LOWER_FAST_DURATION_SEC
+                     (포크만 빠지는 구간 — 거리가 짧아 빨라도 된다)
+
+        부수 효과로 플래너의 "하강 후 정지 확인" 게이트도 실질적으로 동작한다. 예전에는
+        지령값이 1초 만에 0 에 도달해 그 뒤로 변하지 않아 게이트가 자동 통과됐다.
+        """
         commanded_target = self._targets.get(namespace, 0.0)
         start_position = self._ramp_start_positions.get(namespace, 0.0)
         start_time = self._ramp_start_times.get(namespace, 0.0)
         elapsed = max(0.0, self._sim_time - start_time)
-        lowering = commanded_target < start_position
-        ramp_duration = (
-            LIFT_LOWER_RAMP_DURATION_SEC if lowering else LIFT_RAMP_DURATION_SEC
-        )
-        if ramp_duration <= 0.0 or elapsed >= ramp_duration:
-            return commanded_target
-        alpha = elapsed / ramp_duration
-        return start_position + ((commanded_target - start_position) * alpha)
+
+        def _lerp(a, b, dur, t):
+            if dur <= 0.0 or t >= dur:
+                return b
+            return a + (b - a) * (t / dur)
+
+        if commanded_target >= start_position:   # 상승(또는 변화 없음)
+            return _lerp(start_position, commanded_target, LIFT_RAMP_DURATION_SEC, elapsed)
+
+        # 하강: 접촉 구간과 분리 구간의 경계. 목표가 경계보다 높으면 접촉 구간만 있다.
+        zone = max(commanded_target, LIFT_LOWER_SLOW_ZONE_BOTTOM)
+        if start_position <= zone:
+            # 이미 경계 아래에서 시작 → 분리 구간만.
+            return _lerp(start_position, commanded_target,
+                         LIFT_LOWER_FAST_DURATION_SEC, elapsed)
+        if elapsed < LIFT_LOWER_SLOW_DURATION_SEC:
+            return _lerp(start_position, zone, LIFT_LOWER_SLOW_DURATION_SEC, elapsed)
+        return _lerp(zone, commanded_target, LIFT_LOWER_FAST_DURATION_SEC,
+                     elapsed - LIFT_LOWER_SLOW_DURATION_SEC)
 
     def _write_state(self, states: dict) -> None:
         try:
@@ -1854,20 +2280,50 @@ class LiftBridgeRuntime:
         # Stop/Play 리셋 후처리: play 로 물리 씬이 재빌드된 뒤 몇 프레임 기다렸다가 dc 핸들
         # 재획득(리프트 복구) + lift0 + reset_state 기록. 재획득 전엔 stale 핸들을 쓰지
         # 않도록 아래 정상 처리를 스킵한다.
+        # Play 후 예약된 dc 핸들 재획득. 리셋 분기는 early return 하므로 그보다 앞에서
+        # 처리해야 Stop→Play 직후 리셋이 겹쳐도 누락되지 않는다.
+        if self._play_reinit_countdown > 0:
+            self._play_reinit_countdown -= 1
+            if self._play_reinit_countdown == 0:
+                _emit_bridge_log(
+                    "[INFO] Re-acquiring dynamic_control handles after timeline play."
+                )
+                self._init_dynamic_control()
+                if not self._joints:
+                    _emit_bridge_log(
+                        "[ERROR] No lift joints bound after play re-acquire — "
+                        "lift commands will be silently ignored."
+                    )
         if self._pending_reset_seq is not None:
             self._reset_reinit_countdown -= 1
+            # 되돌린 팔레트는 안정 창 동안 매 스텝 다시 고정한다. teleport 로 생긴 미세
+            # 관통을 PhysX 가 밀어내려 해도 그 임펄스가 누적되지 못하고 즉시 상쇄된다.
+            if self._resettle_pallet_paths:
+                self._restore_pallet_positions(
+                    log=False, only_paths=self._resettle_pallet_paths
+                )
             if self._reset_reinit_countdown <= 0:
                 seq = self._pending_reset_seq
                 self._pending_reset_seq = None
-                self._init_dynamic_control()
+                self._resettle_pallet_paths = []
+                # soft reset 은 물리 씬을 재빌드하지 않으므로 dc 핸들이 그대로 유효하다.
+                # Stop→Play 를 거친 경우에만 재획득한다.
+                if not self._reset_is_soft:
+                    self._init_dynamic_control()
+                self._reset_is_soft = False
                 for namespace in self._targets:
                     self._targets[namespace] = 0.0
                     self._ramp_start_positions[namespace] = 0.0
                     self._ramp_start_times[namespace] = self._sim_time
+                # ★ 2026-08-02: 명령 파일도 함께 0 으로 덮어쓴다.
+                # 내부 _targets 만 0 으로 만들면, 같은 스텝의 _read_cmd() 가 곧바로
+                # stale 한 lift_cmd(0.04)를 다시 읽어 되돌려버린다. 실측: 회차가
+                # 포크를 올린 채 끝나면 다음 회차도 lift=0.0400 으로 시작했다.
+                self._write_cmd({ns: 0.0 for ns in self._targets})
                 self._write_state({ns: 0.0 for ns in self._targets})
                 self._write_reset_state(seq)
                 _emit_bridge_log(
-                    f"[INFO] Reset seq={seq} finalize: dc handles re-acquired, lift=0."
+                    f"[INFO] Reset seq={seq} finalize: lift=0, reset_state written."
                 )
             return
         if self._step_count % POLL_INTERVAL == 0:
@@ -1876,6 +2332,9 @@ class LiftBridgeRuntime:
             self._read_target_visual_cmd()
             self._read_pallet_delete_cmd()
             self._read_reset_cmd()
+        # reset 으로 stop 요청됨 → 곧 물리가 멈추므로 이 프레임 이후 lift 처리 스킵.
+        if self._pending_play_seq is not None:
+            return
 
         states = {}
         for namespace, dof_handle in self._joints.items():
@@ -1894,16 +2353,26 @@ class LiftBridgeRuntime:
                 current = float(self._dc.get_dof_position(dof_handle))
             except Exception:
                 current = 0.0
+            # ★ 2026-08-10: lift_state 로 나가는 값은 **여기서** 만들어진다.
+            # (_get_current_position 이 아니다 — 그쪽에만 워치독을 달았다가 NaN 이
+            #  그대로 새어 나갔다.) stale 핸들은 예외 없이 NaN 을 돌려주고, 그 NaN 이
+            # 파일에 실리면 플래너의 리프트 완료 판정이 영영 성립하지 않는다.
+            current = self._sanitize_lift_position(namespace, current, target)
 
             if abs(current - target) > 1e-4:
                 try:
                     self._dc.set_dof_position(dof_handle, target)
-                    current = float(self._dc.get_dof_position(dof_handle))
+                    current = self._sanitize_lift_position(
+                        namespace, float(self._dc.get_dof_position(dof_handle)), target
+                    )
                 except Exception:
                     pass
 
             try:
-                states[namespace] = round(float(current), 6)
+                value = float(current)
+                if not math.isfinite(value):
+                    value = float(target)
+                states[namespace] = round(value, 6)
             except Exception:
                 states[namespace] = 0.0
 
@@ -1911,18 +2380,30 @@ class LiftBridgeRuntime:
             self._write_state(states)
 
 
-_LIFT_BRIDGE = None
+# 재실행(exec) 사이에도 살아남는 단일 인스턴스 키. Script Editor 재실행은 이 파일을 다시
+# exec 하는데, 모듈 전역은 실행 네임스페이스에 따라 유지 안 될 수 있어 이전 인스턴스를
+# 못 찾고 shutdown 을 못 해 브리지가 2개 뜨는 문제가 있었다. builtins 에 참조를 보관하면
+# exec/네임스페이스와 무관하게 이전 인스턴스를 찾아 확실히 종료할 수 있다.
+_LIFT_BRIDGE_BUILTINS_KEY = "_capstone_lift_bridge_instance"
 
 
 def start_lift_bridge():
-    global _LIFT_BRIDGE
-    if _LIFT_BRIDGE is not None:
+    """단일 인스턴스 보장: 재실행 시 이전 브리지를 shutdown(구독 전부 해제)한 뒤 새로 만든다."""
+    import builtins
+
+    prev = getattr(builtins, _LIFT_BRIDGE_BUILTINS_KEY, None)
+    if prev is not None:
         try:
-            _LIFT_BRIDGE.shutdown()
-        except Exception:  # noqa: BLE001
-            pass
-    _LIFT_BRIDGE = LiftBridgeRuntime()
-    return _LIFT_BRIDGE
+            prev.shutdown()
+            _emit_bridge_log(
+                "[INFO] Previous lift bridge instance shut down (single-instance guard)."
+            )
+        except Exception as exc:  # noqa: BLE001
+            _emit_bridge_log(f"[WARN] Previous bridge shutdown failed: {exc}")
+        setattr(builtins, _LIFT_BRIDGE_BUILTINS_KEY, None)
+    bridge = LiftBridgeRuntime()
+    setattr(builtins, _LIFT_BRIDGE_BUILTINS_KEY, bridge)
+    return bridge
 
 
 start_lift_bridge()

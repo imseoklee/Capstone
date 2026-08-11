@@ -1,0 +1,27 @@
+{
+  "status": "completed",
+  "updated_ros_time_sec": 2751.8,
+  "robot_namespace": "iw_hub_ros_01",
+  "target_pallet": "",
+  "blocker_pallet": null,
+  "durations": {
+    "digging_time_sec": null,
+    "relocate_time_sec": null,
+    "total_time_sec": 205.35,
+    "home_return_time_sec": null,
+    "total_with_return_sec": null,
+    "amr1_nav2_total_sec": 0.0
+  },
+  "events": {
+    "amr1_move_start_time": null,
+    "amr1_first_pre_dock_arrival_time": null,
+    "amr1_digging_start_time": null,
+    "amr1_target_returned_pre_dock_with_load_time": null,
+    "amr1_blocker_wait_arrival_time": null,
+    "amr1_move_to_relocation_start_time": null,
+    "amr1_relocation_placed_time": null,
+    "amr1_home_arrival_time": null,
+    "final_delivery_time": 2725.35,
+    "state_COMPLETED": 2751.8
+  }
+}

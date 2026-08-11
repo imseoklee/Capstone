@@ -1,0 +1,15 @@
+{
+  "repeat_count": 20,
+  "partial": true,
+  "clock": "sim_time",
+  "namespaces": {},
+  "failed_trials": [
+    1
+  ],
+  "failure_reasons": {
+    "1": "iw_hub_ros_01(stuck)"
+  },
+  "failure_counts": {
+    "stuck": 1
+  }
+}

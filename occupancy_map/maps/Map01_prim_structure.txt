@@ -1,5 +1,5 @@
 /Root/PackingStation_01 | position=(-9.056735, -11.017332, 0.000000)
-/Root/PackingStation_02 | position=(-9.056735, -7.423392, 0.000000)
+/Root/PackingStation_02 | position=(-9.056735, -6.908605, 0.000000)
 /Root/PalletBin_A_01 | position=(5.416505, 2.600000, 0.291940)
 /Root/PalletBin_A_02 | position=(6.760789, 2.600000, 0.291940)
 /Root/PalletBin_B_01 | position=(5.410892, 0.400000, 0.291940)

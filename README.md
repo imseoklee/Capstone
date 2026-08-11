@@ -129,6 +129,143 @@ tail -f $CAPSTONE_ROOT/iw_hub_ros_01_log     # AMR2 (2대 모드)
 
 전체 정지: `~/Capstone-Capston_Workspace_One_AMR/stop_all.sh`
 
+## Headless 실행
+
+Isaac Sim 창 없이 무인으로 돌린다. GUI 방식에서 사람이 하던 세 가지(스테이지 열기 →
+Script Editor 에서 브리지 실행 → Play)를 `run_isaac_headless.py` 가 순서대로 수행한다.
+**브리지 코드는 수정하지 않았다** — 표준 Isaac 런타임 API 만 쓰므로 standalone 에서도
+그대로 동작한다.
+
+RTX 라이다는 오프스크린 렌더를 계속 쓰므로 **정상 동작한다** — `headless=True` 는
+"창 없음"이지 "렌더 없음"이 아니다.
+
+### Terminal 1 (headless)
+
+```bash
+cd ~/Capstone-Capston_Workspace_One_AMR
+./run_isaac_headless.sh                        # 창 없이
+CAPSTONE_HEADLESS=0 ./run_isaac_headless.sh    # 같은 자동화 순서를 창 띄우고 (디버그용)
+```
+
+### Terminal 2 (Nav2) — GUI 방식과 동일
+
+```bash
+cd ~/Capstone-Capston_Workspace_One_AMR
+./run_nav2.sh                          # RViz 없음 (기본)
+CAPSTONE_USE_RVIZ=True ./run_nav2.sh   # RViz 켜기 (costmap 눈으로 확인할 때)
+ONE_AMR_ROBOTS=1 ./run_nav2.sh         # 단일 AMR 로 전환
+```
+
+`/clock` 이 뜰 때까지 스스로 기다리므로 Terminal 1 이 headless 여도 그대로 쓴다.
+
+### Terminal 3 (Planner) — GUI 방식과 동일
+
+```bash
+cd ~/Capstone-Capston_Workspace_One_AMR
+./run_planner.sh                # 1회
+REPEAT_COUNT=3 ./run_planner.sh # 3회 무인 반복
+```
+
+### Terminal 4 (Log, 선택)
+
+```bash
+tail -f $CAPSTONE_ROOT/iw_hub_ros_log        # AMR1
+tail -f $CAPSTONE_ROOT/iw_hub_ros_01_log     # AMR2
+tail -f $CAPSTONE_ROOT/isaac_lift_bridge_log # 리프트/삭제/리셋 브리지
+```
+
+> **Terminal 2·3·4 는 GUI 방식과 완전히 동일하다. Terminal 1 만 바뀐다.**
+
+### 반드시 알아야 할 두 가지
+
+**① `async rendering` 은 RTX 라이다를 죽인다 — 런처가 강제로 끈다.**
+
+뷰포트라는 렌더 소비자가 없는 상태에서 렌더를 시뮬 스레드와 분리하면 렌더 패스가 굶고,
+라이다는 그 파이프라인 위에 있어 함께 멈춘다. 그러면 AMCL 이 `map→odom` 을 못 만들고
+`global_costmap` 활성화가 실패해 **Nav2 기동이 전체 중단**된다
+(`Failed to bring up all requested nodes. Aborting bringup.`).
+
+가장 위험한 건 **"빨라진 것처럼 보인다"**는 점이다. 라이다 렌더 부하가 사라져 RTF 가
+0.5 → 1.0 으로 뛰지만 일을 빨리 한 게 아니라 안 한 것이다. 더 나쁜 경우엔 라이다가 기동
+직후엔 나오다 나중에 멈춰, 미션이 상태 전이만 하며 완주하고 **AMR 이 팔레트를 들지 않은
+채 "성공" 로그를 남긴다** — 로그만 보면 정상이라 회차 전체가 무효인 걸 모른다.
+`lowLatency` 만 꺼도 동일하게 죽는다(`asyncRendering` 자체가 원인).
+
+그래서 headless 런처는 셸에 남은 `CAPSTONE_ASYNC_RENDERING` 값을 **무시하고 0 으로
+강제**한다. 실험 목적으로 켜려면 `CAPSTONE_FORCE_ASYNC=1` 을 명시해야 한다.
+
+**② Play 는 맨 마지막, 그리고 Play *이후* 브리지를 한 번 더 실행한다.**
+
+- Play 가 스테이지/ROS2 컨텍스트 로드보다 먼저 나가면 static TF(`tf_static`,
+  transient_local/latched)가 Play 시 한 번만 발행되는 것을 놓쳐 **AMCL 이 `map→odom` 을
+  영영 못 잡는다.** 그래서 확장 → 스테이지 → 브리지를 모두 끝낸 뒤 Play 하고 120 프레임
+  더 돌린다.
+- `dynamic_control` 의 articulation 핸들은 PhysX 초기화(=Play) 이후에만 유효하다.
+  Play 전에만 잡으면 `[ERROR] Articulation not found: /iw_hub_ROS (prim valid=True)` 가
+  나고 `lift_state.json` 이 계속 0 이라 **리프트가 전혀 동작하지 않는다.** 이 상태로도
+  미션은 끝까지 진행되므로 특히 위험하다. 브리지에 단일 인스턴스 가드가 있어 재실행은
+  안전하다.
+
+### 기동 확인 (필수)
+
+```bash
+source ~/Capstone-Capston_Workspace_One_AMR/use_one_amr_env.sh
+ros2 topic hz /clock                             # 있어야 함
+ros2 topic hz /iw_hub_ros/front_2d_lidar/scan    # 3 Hz 이상 — 없으면 렌더 파이프라인 문제
+ros2 topic hz /iw_hub_ros/amcl_pose              # Nav2 기동 후. 없으면 static TF latch 실패
+grep -i articulation $CAPSTONE_ROOT/isaac_lift_bridge_log | tail        # ERROR 없어야 함
+grep "Async rendering" $CAPSTONE_ROOT/isaac_lift_bridge_log | tail -1   # OFF 여야 함
+```
+
+**라이다나 `amcl_pose` 가 안 나오면 거기서 멈출 것.** 그대로 두면 빈 포크로 미션을
+완주해 결과가 통째로 무효가 된다.
+
+Isaac 번들 Python(3.11)과 ROS Jazzy rclpy(3.12)의 ABI 가 달라 런처 내부 라이다 워치독은
+대체로 실패한다(치명적이지 않음). 별도 터미널에서 감시할 것:
+
+```bash
+watch -n5 'ros2 topic hz /iw_hub_ros/front_2d_lidar/scan --window 10'
+```
+
+### 결과 확인
+
+One_AMR 은 결과가 **네임스페이스별**이다:
+
+```bash
+cat $CAPSTONE_ROOT/result/summary.json              # 회차 집계(양쪽 로봇)
+cat $CAPSTONE_ROOT/result/iw_hub_ros/trial_1.json
+ls  $CAPSTONE_ROOT/result/kpi_report.html           # KPI + 간트차트
+```
+
+`summary.json` 에서 볼 것:
+
+| 필드 | 의미 |
+|---|---|
+| `partial` | `true` 면 아직 진행 중(회차마다 중간 저장된다) |
+| `clock` | `sim_time` 이어야 정상. `wall_clock` 이면 플래너 `use_sim_time` 미적용 |
+| `trials` | 회차별 시간. **값이 모두 달라야 정상** — 같은 값이 반복되면 stale 집계 |
+
+직전 세션 산출물은 시작할 때 `*.prev` 로 치워지므로 섞이지 않는다.
+
+### 문제 해결
+
+| 증상 | 조치 |
+|---|---|
+| `amcl_pose` 무발행 | `run_isaac_headless.py` 의 `pump(120, "post-play static TF latch")` → 300 |
+| 라이다 무발행 | 브리지 로그의 `Async rendering` 이 OFF 인지 확인. ON 이면 `CAPSTONE_FORCE_ASYNC` 해제 |
+| `Articulation not found` 가 Play 후에도 남음 | `pump(60, "post-play bridge re-init")` 를 늘린다 |
+| 스테이지 로드 안 끝남 | `range(6000)` 을 늘린다 |
+| `isaacsim` 모듈 없음 | 반드시 `~/isaacsim/python.sh` 로 실행 |
+| `Could not import rclpy` 경고 | **무해**. Isaac 번들 Python 이 시스템 rclpy 를 못 읽는 것. ROS2 브리지는 자체 C++ 구현 사용 |
+| Nav2 `Aborting bringup` | 라이다 무발행이 원인. 위 ① 참조 |
+
+### v4_2 와 동시 실행은 불가
+
+두 프로젝트가 **`ROS_DOMAIN_ID=0` 과 로봇 네임스페이스(`iw_hub_ros`, `iw_hub_ros_01`)를
+공유**한다. 같이 띄우면 토픽이 충돌해 실험이 성립하지 않는다. Isaac Sim 두 인스턴스도
+GPU/sim 컨텍스트가 충돌해 세그폴트가 나고(`run_isaac.sh` 가 기존 인스턴스를 죽이는 이유),
+GPU 메모리도 부족하다. 병목이 GPU 이므로 병렬화 이득도 거의 없다 — **순차로 돌릴 것.**
+
 ## Rebuild Guide
 
 플래너/브리지/runner 등 **Python 코드**를 수정하면 재빌드:

@@ -1,0 +1,35 @@
+{
+  "repeat_count": 3,
+  "partial": false,
+  "clock": "sim_time",
+  "namespaces": {
+    "iw_hub_ros": {
+      "trials_completed": 1,
+      "trials": [
+        924.2
+      ],
+      "mean_total_sec": 924.2,
+      "std_total_sec": 0.0
+    },
+    "iw_hub_ros_01": {
+      "trials_completed": 1,
+      "trials": [
+        924.2
+      ],
+      "mean_total_sec": 924.2,
+      "std_total_sec": 0.0
+    }
+  },
+  "failed_trials": [
+    1,
+    2
+  ],
+  "failure_reasons": {
+    "1": "iw_hub_ros_01(stuck)",
+    "2": "timeout"
+  },
+  "failure_counts": {
+    "stuck": 1,
+    "timeout": 1
+  }
+}

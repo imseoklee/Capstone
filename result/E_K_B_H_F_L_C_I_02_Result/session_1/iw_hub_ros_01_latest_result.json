@@ -1,0 +1,28 @@
+{
+  "status": "running",
+  "updated_ros_time_sec": 18053.651,
+  "robot_namespace": "iw_hub_ros_01",
+  "target_pallet": "PalletBin_L_02",
+  "blocker_pallet": "PalletBin_L_01",
+  "durations": {
+    "digging_time_sec": null,
+    "relocate_time_sec": null,
+    "total_time_sec": null,
+    "total_processing_time_sec": null,
+    "return_time_sec": null,
+    "amr1_nav2_total_sec": 24.6
+  },
+  "events": {
+    "amr1_move_start_time": 18026.001,
+    "amr1_first_pre_dock_arrival_time": 18053.651,
+    "amr1_digging_start_time": 18053.651,
+    "amr1_target_returned_pre_dock_with_load_time": null,
+    "amr1_blocker_wait_arrival_time": null,
+    "amr1_move_to_relocation_start_time": null,
+    "amr1_relocation_placed_time": null,
+    "amr1_home_arrival_time": null,
+    "final_delivery_time": null,
+    "state_DIGGING": 18053.651,
+    "state_MOVE_TO_PRE_DOCK": 18024.551
+  }
+}

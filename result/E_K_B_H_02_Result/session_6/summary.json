@@ -1,0 +1,10 @@
+{
+  "repeat_count": 10,
+  "partial": true,
+  "clock": "sim_time",
+  "namespaces": {},
+  "failed_trials": [
+    1,
+    2
+  ]
+}
