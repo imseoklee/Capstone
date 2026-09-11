@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capstone 실험 대시보드</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<div id="warnings" class="warnings" hidden></div>
+
+<main class="page">
+
+  <!-- 1. 실행 버튼 4개 -->
+  <section class="launch">
+    <div class="launch-grid">
+      <button class="run-btn" data-project="solo"   data-mode="gui">비협업 Isaac Sim 실행<small>GUI</small></button>
+      <button class="run-btn" data-project="collab" data-mode="gui">협업 Isaac Sim 실행<small>GUI</small></button>
+      <button class="run-btn" data-project="solo"   data-mode="headless">비협업 Isaac Sim 실행<small>headless</small></button>
+      <button class="run-btn" data-project="collab" data-mode="headless">협업 Isaac Sim 실행<small>headless</small></button>
+    </div>
+    <div class="launch-opts">
+      <label>반복 횟수 <input type="number" id="repeat" min="1" max="50" value="10"></label>
+      <label title="RTF 가 떨어져 회차당 벽시계 시간이 늘어납니다.">
+        <input type="checkbox" id="rviz"> RViz 켜기
+      </label>
+      <label title="회차 타임아웃(벽시계). 주문 수에서 자동 추정합니다.">
+        타임아웃(초) <input type="number" id="timeout" min="60" step="100">
+        <button type="button" id="timeout-auto" class="mini">자동</button>
+      </label>
+      <span id="cost-estimate" class="cost"></span>
+    </div>
+    <div class="launch-opts">
+      <button type="button" id="kill-isaac" class="danger small" disabled>Isaac Sim 종료</button>
+      <span id="isaac-state" class="meta" style="margin:0">Isaac 상태 확인 중…</span>
+    </div>
+    <p id="launch-note" class="note"></p>
+  </section>
+
+  <!-- 2. 주문 -->
+  <section class="block">
+    <h2>주문</h2>
+    <div class="panel">
+      <div id="order-grid" class="grid2"></div>
+      <div class="panel-actions">
+        <label>prefix 순서로 채우기
+          <select id="prefix-n"></select>
+        </label>
+        <button type="button" id="clear-orders" class="mini">전체 해제</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. 적용될 순서 -->
+  <section class="block">
+    <h2>다음 실행에 적용될 파레트 주문 순서</h2>
+    <div class="panel">
+      <div id="order-chain" class="chain"><span class="muted">주문을 선택하세요.</span></div>
+      <p id="order-meta" class="meta"></p>
+      <p id="order-warn" class="note" hidden></p>
+    </div>
+  </section>
+
+  <!-- 4. 실행 상태 -->
+  <section class="block" id="status-block" hidden>
+    <h2>상태</h2>
+    <div class="panel">
+      <p id="status-line" class="status-line"></p>
+      <div id="pipeline" class="pipeline"></div>
+      <div id="trial-bar" class="bar"><div id="trial-fill"></div></div>
+      <p id="trial-text" class="meta"></p>
+      <div id="trial-chips" class="chips"></div>
+      <div id="live" class="live"></div>
+      <div class="panel-actions">
+        <button type="button" id="stop-btn" class="danger">중지 (stop_all.sh)</button>
+        <button type="button" id="live-kpi" class="mini">현재 실행 KPI 보기</button>
+        <button type="button" id="clear-btn" class="mini" hidden>배너 지우기</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. 로그 -->
+  <section class="block" id="log-block" hidden>
+    <h2>로그</h2>
+    <div class="panel">
+      <div id="log-tabs" class="tabs"></div>
+      <pre id="log-view" class="log"></pre>
+    </div>
+  </section>
+
+  <!-- 6·7. KPI 블록 (config 의 kpi_blocks 로 생성) -->
+  <div id="kpi-blocks"></div>
+
+  <!-- 8. 결과 보기 -->
+  <section class="block" id="report-block" hidden>
+    <h2 id="report-title">결과</h2>
+    <div class="panel">
+      <div id="report-summary" class="cards"></div>
+      <div class="panel-actions">
+        <button type="button" id="btn-detail" class="mini">조건 리포트 생성</button>
+        <button type="button" id="btn-compare" class="mini">협업 vs 비협업 비교</button>
+        <button type="button" id="report-close" class="mini">닫기</button>
+      </div>
+      <pre id="tool-output" class="log small" hidden></pre>
+      <iframe id="report-frame" sandbox title="KPI 리포트"></iframe>
+    </div>
+  </section>
+
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

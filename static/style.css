@@ -1,0 +1,253 @@
+:root {
+  --navy: #10307a;
+  --navy-dark: #0a2359;
+  --ink: #1b1b1f;
+  --muted: #6b7280;
+  --line: #c9ccd4;
+  --bg: #dcdcdc;
+  --panel: #ffffff;
+  --ok: #1c7a3e;
+  --warn: #b8860b;
+  --bad: #b3261e;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.55 "Pretendard", "Noto Sans KR", system-ui, sans-serif;
+}
+
+.page { max-width: 1000px; margin: 0 auto; padding: 24px 20px 80px; }
+
+h2 {
+  font-size: 15px;
+  color: var(--navy);
+  margin: 26px 0 8px;
+  font-weight: 700;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  padding: 18px 22px;
+}
+
+.muted { color: var(--muted); }
+.meta { color: var(--muted); font-size: 13px; margin: 10px 0 0; }
+.note { font-size: 13px; color: var(--warn); margin: 10px 0 0; }
+
+/* ---- 실행 버튼 ---- */
+.launch { padding-top: 10px; }
+
+.launch-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px 28px;
+}
+
+.run-btn {
+  background: var(--navy);
+  color: #fff;
+  border: 0;
+  border-radius: 999px;
+  padding: 16px 20px;
+  font-size: 16px;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+.run-btn small { font-weight: 400; opacity: .75; font-size: 12px; }
+.run-btn:hover:not(:disabled) { background: var(--navy-dark); }
+.run-btn:disabled { background: #9aa1ae; cursor: not-allowed; }
+
+.launch-opts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 18px;
+  margin-top: 16px;
+  font-size: 13px;
+  color: #333;
+}
+.launch-opts input[type=number] { width: 74px; padding: 3px 6px; }
+.cost { margin-left: auto; color: var(--muted); }
+
+/* ---- 체크박스 격자 ---- */
+.grid2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 40px;
+}
+
+.opt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  padding: 3px 0;
+  position: relative;
+}
+.opt input { position: absolute; opacity: 0; pointer-events: none; }
+
+.opt .box {
+  width: 17px; height: 17px;
+  border: 1px solid #a8adb8;
+  background: #eceef2;
+  flex: 0 0 auto;
+  position: relative;
+}
+.opt input:checked + .box::after {
+  content: "";
+  position: absolute;
+  left: 3px; top: -6px;
+  width: 8px; height: 15px;
+  border: solid #c1121f;
+  border-width: 0 3px 3px 0;
+  transform: rotate(42deg);
+}
+.opt input:disabled ~ .label { color: #a3a8b3; }
+.opt input:disabled + .box { background: #f4f5f7; border-color: #d3d6dd; }
+
+.opt .label { font-size: 15px; }
+.opt .seq {
+  font-size: 12px;
+  color: #fff;
+  background: var(--navy);
+  border-radius: 999px;
+  min-width: 20px;
+  padding: 1px 7px;
+  text-align: center;
+}
+.opt .sub { font-size: 12px; color: var(--muted); margin-left: 8px; }
+
+.panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid #eceef2;
+  font-size: 13px;
+}
+.panel-actions.right { justify-content: flex-end; }
+
+button.mini {
+  border: 1px solid var(--line);
+  background: #f6f7f9;
+  padding: 5px 12px;
+  font-size: 13px;
+  cursor: pointer;
+}
+button.mini:hover { background: #eceef2; }
+button.danger { border: 0; background: var(--bad); color: #fff; padding: 8px 16px; cursor: pointer; }
+button.danger.small { padding: 5px 14px; font-size: 13px; }
+button.danger:disabled { background: #c9a5a2; }
+button.go { border: 0; background: var(--navy); color: #fff; padding: 7px 16px; cursor: pointer; }
+button:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ---- 주문 순서 체인 ---- */
+.chain { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-height: 26px; }
+.chain .item { font-size: 15px; }
+.chain .arrow { color: var(--navy); font-size: 17px; }
+
+/* ---- 상태 ---- */
+.status-line { margin: 0 0 14px; font-weight: 600; }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; }
+.dot.running { background: var(--ok); }
+.dot.done { background: var(--navy); }
+.dot.bad { background: var(--bad); }
+.dot.idle { background: #9aa1ae; }
+
+.pipeline { display: flex; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; }
+.pill {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 3px 14px;
+  font-size: 12px;
+  background: #f6f7f9;
+}
+.pill.on { background: #e6f4ea; border-color: #9ccdaa; color: var(--ok); }
+.pill.off { background: #fdeceb; border-color: #e2a9a5; color: var(--bad); }
+
+.bar { height: 10px; background: #eceef2; border: 1px solid var(--line); }
+.bar > div { height: 100%; background: var(--navy); width: 0; transition: width .3s; }
+
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.chip {
+  font-size: 12px;
+  border: 1px solid var(--line);
+  padding: 2px 9px;
+  background: #f6f7f9;
+}
+.chip.ok { background: #e6f4ea; border-color: #9ccdaa; }
+.chip.bad { background: #fdeceb; border-color: #e2a9a5; color: var(--bad); }
+.chip.now { background: var(--navy); color: #fff; border-color: var(--navy); }
+
+.live { margin-top: 16px; font-size: 13px; }
+.live table { border-collapse: collapse; width: 100%; }
+.live td { padding: 4px 10px 4px 0; border-bottom: 1px solid #f0f1f4; }
+.live td:first-child { color: var(--muted); width: 130px; }
+
+/* ---- 경고 ---- */
+.warnings {
+  background: var(--bad);
+  color: #fff;
+  padding: 12px 20px;
+  font-size: 14px;
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+.warnings p { margin: 3px 0; }
+
+/* ---- 로그 ---- */
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.tab {
+  border: 1px solid var(--line);
+  background: #f6f7f9;
+  padding: 4px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.tab.active { background: var(--navy); color: #fff; border-color: var(--navy); }
+
+.log {
+  background: #16181d;
+  color: #d8dbe2;
+  font: 12px/1.45 ui-monospace, "DejaVu Sans Mono", monospace;
+  padding: 12px;
+  height: 320px;
+  overflow: auto;
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.log.small { height: 160px; margin-bottom: 14px; }
+
+/* ---- 리포트 ---- */
+.cards { display: flex; flex-wrap: wrap; gap: 12px; }
+.card {
+  border: 1px solid var(--line);
+  padding: 10px 16px;
+  min-width: 120px;
+  background: #f9fafb;
+}
+.card b { display: block; font-size: 19px; color: var(--navy); }
+.card span { font-size: 12px; color: var(--muted); }
+
+#report-frame {
+  width: 100%;
+  height: 660px;
+  border: 1px solid var(--line);
+  background: #fff;
+  margin-top: 14px;
+}
+
+.kpi-go { display: flex; align-items: center; gap: 10px; justify-content: center; margin-top: 16px; }
+.kpi-go .arrow { color: var(--navy); font-size: 18px; }

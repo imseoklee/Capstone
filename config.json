@@ -1,0 +1,54 @@
+{
+  "host": "127.0.0.1",
+  "port": 8770,
+
+  "_comment_prefix": "prefix 실험 설계의 고정 순서. N주문 = 앞 N개. 섞으면 '주문 수' 효과와 '라인' 효과가 교락된다.",
+  "prefix_sequence": ["E", "K", "B", "H", "F", "L", "C", "I", "D", "G", "A", "J"],
+  "lines": ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"],
+
+  "_comment_token": "파일에 쓰는 이름과 화면 표기의 밑줄 위치가 다르다. 파일에는 반드시 PalletBin_ 을 쓸 것.",
+  "order_token": "PalletBin_{L}_02",
+  "display_token": "Pallet_Bin_{L}_02",
+
+  "defaults": {
+    "repeat_count": 10,
+    "sim_sec_per_order": 250.0,
+    "rtf_estimate": 0.25,
+    "timeout_safety": 1.5,
+    "timeout_floor": 2500.0
+  },
+
+  "projects": {
+    "solo": {
+      "title": "비협업",
+      "subtitle": "One_AMR · 독립 2대",
+      "root": "~/Capstone-Capston_Workspace_One_AMR",
+      "env_script": "use_one_amr_env.sh",
+      "namespaces": ["iw_hub_ros", "iw_hub_ros_01"],
+      "result_layout": "per_ns",
+      "rviz_env": {"name": "CAPSTONE_USE_RVIZ", "on": "True", "off": "False"},
+      "extra_env": {"ONE_AMR_ROBOTS": "2"},
+      "has_order_status": true
+    },
+    "collab": {
+      "title": "협업",
+      "subtitle": "v4_2 · 2 AMR 협업",
+      "root": "~/Capstone-Capstone_version4_2",
+      "env_script": "use_v4_env.sh",
+      "namespaces": ["iw_hub_ros", "iw_hub_ros_01"],
+      "result_layout": "flat",
+      "rviz_env": {"name": "CAPSTONE_RVIZ", "on": "1", "off": "0"},
+      "extra_env": {},
+      "has_order_status": false
+    }
+  },
+
+  "_comment_kpi": "그림대로 2블록. 비협업=단일주문(라인별), 협업=다중주문(prefix 고정).",
+  "kpi_blocks": [
+    {"project": "solo",   "kind": "single", "title": "비협업 KPI", "subtitle": "단일 주문 KPI"},
+    {"project": "collab", "kind": "multi",  "title": "협업 KPI",   "subtitle": "다중 주문 KPI"}
+  ],
+
+  "_comment_tools": "compare/build_report 스크립트는 v4_2 에만 있다.",
+  "tools_project": "collab"
+}
