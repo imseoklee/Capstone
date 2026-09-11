@@ -1,0 +1,15 @@
+{
+  "repeat_count": 1,
+  "partial": false,
+  "clock": "sim_time",
+  "namespaces": {},
+  "failed_trials": [
+    1
+  ],
+  "failure_reasons": {
+    "1": "timeout"
+  },
+  "failure_counts": {
+    "timeout": 1
+  }
+}

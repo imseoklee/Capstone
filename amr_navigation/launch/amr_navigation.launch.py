@@ -80,6 +80,14 @@ def generate_launch_description() -> LaunchDescription:
             "자동 판별한다(예: 주문 1건 PalletBin_B_02 → B_02, 4건 → E_K_B_H_02)."
         ),
     )
+    # 회차 타임아웃(**벽시계**. experiment_runner 는 use_sim_time 을 켜지 않는다).
+    # 기본 2500 s 는 RTF 27% 에서 sim 675 s ≈ 주문 3개 분량이라, 주문이 4개 이상이면
+    # 정상 진행 중인 회차가 타임아웃으로 FAILED 처리된다. 주문 수에 맞춰 올려서 쓸 것.
+    declare_trial_timeout = DeclareLaunchArgument(
+        "trial_timeout_sec", default_value="2500.0",
+        description=("회차 타임아웃(초, 벽시계). 주문 수에 비례해 늘려야 한다 — "
+                     "주문 3개에 약 2500 s 가 기준선이다."),
+    )
     # 배달지 배정은 **선착순 안쪽 우선 동적 선점**이다(shared_overrides 의
     # packing_station_prim_prefix + 플래너의 _claim_packing_station).
     # 예전에는 여기서 로봇마다 PackingStation 을 정적 고정했는데, 도착 순서를 무시해
@@ -188,6 +196,9 @@ def generate_launch_description() -> LaunchDescription:
                 "experiment_label": ParameterValue(
                     LaunchConfiguration("experiment_label"), value_type=str
                 ),
+                "trial_timeout_sec": ParameterValue(
+                    LaunchConfiguration("trial_timeout_sec"), value_type=float
+                ),
             }],
         )
     )
@@ -210,6 +221,7 @@ def generate_launch_description() -> LaunchDescription:
             declare_repeat,
             declare_amcl_diag,
             declare_experiment_label,
+            declare_trial_timeout,
             OpaqueFunction(function=_clear_order_status),
             *nodes,
         ]

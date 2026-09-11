@@ -26,6 +26,7 @@ from amr_navigation.capstone_logic import (
     load_robot_specs,
     load_top_level_pallets,
     pre_dock_process_from_pair,
+    rect_clearance,
     select_closest_robot,
 )
 
@@ -158,6 +159,28 @@ class CapstoneTaskPlanner(Node):
         # lift_state 가 NaN 인 채 이 시간을 넘기면 그 회차를 stuck 으로 접는다.
         # Isaac 브리지가 articulation 을 잃은 상태라 회차를 끝까지 갈 수 없다.
         self.declare_parameter("lift_stall_timeout_sec", 60.0)
+        # ★ 2026-08-13: 상호 근접 가드 (v4_2 에서 이식).
+        # 수동 도킹 구간은 cmd_vel 을 플래너가 직접 내보내 Nav2·costmap 을 우회하므로
+        # costmap 이 상대를 보고 있어도 소용이 없다. footprint 직사각형 간 최단거리로
+        # 판정하고, **가까워지는 방향의 명령만** 막는다(멀어지는 명령까지 막으면 양쪽이
+        # 동시에 멈춰 데드락). 실측(One_AMR 7주문): 두 로봇이 몸통 간격 0.23 m 로
+        # 마주 선 채 300 초간 굳었고, 그 구간엔 아무 감시도 없었다.
+        self.declare_parameter("peer_guard_enabled", True)
+        self.declare_parameter("peer_guard_stop_clearance", 0.35)
+        self.declare_parameter("peer_guard_resume_clearance", 0.50)
+        self.declare_parameter("peer_guard_predict_horizon_sec", 0.3)
+        self.declare_parameter("peer_guard_max_angular_speed", 0.4)
+        self.declare_parameter("peer_guard_pose_timeout_sec", 2.0)
+        # 속도 연동 정지거리. 상수 0.35 m 는 저속 도킹용이라 빠른 후진 구간의 제동거리를
+        # 못 덮어, 가드가 걸린 뒤에도 관성으로 밀려 관통 → 양쪽 명령 영구 차단이 된다.
+        self.declare_parameter("peer_guard_brake_time_sec", 0.80)
+        self.declare_parameter("peer_guard_brake_margin", 0.15)
+        # base_link 기준 로봇 footprint. AMR 은 후미가 긴 비대칭 형상이라 중심간
+        # 거리로는 실제 간격을 알 수 없다(중심 1.88 m = 몸통 0.23 m).
+        self.declare_parameter("robot_footprint_x_min", -1.25)
+        self.declare_parameter("robot_footprint_x_max", 0.40)
+        self.declare_parameter("robot_footprint_y_min", -0.40)
+        self.declare_parameter("robot_footprint_y_max", 0.40)
         self.declare_parameter("dock_distance", 1.0)
         self.declare_parameter("dock_speed", 0.12)
         self.declare_parameter("dock_ramp_duration_sec", 1.0)
@@ -546,6 +569,34 @@ class CapstoneTaskPlanner(Node):
         )
         self.lift_stall_timeout_sec = float(
             self.get_parameter("lift_stall_timeout_sec").value
+        )
+        self.peer_guard_enabled = bool(self.get_parameter("peer_guard_enabled").value)
+        self.peer_guard_stop_clearance = float(
+            self.get_parameter("peer_guard_stop_clearance").value
+        )
+        self.peer_guard_resume_clearance = float(
+            self.get_parameter("peer_guard_resume_clearance").value
+        )
+        self.peer_guard_predict_horizon_sec = float(
+            self.get_parameter("peer_guard_predict_horizon_sec").value
+        )
+        self.peer_guard_max_angular_speed = float(
+            self.get_parameter("peer_guard_max_angular_speed").value
+        )
+        self.peer_guard_pose_timeout_sec = float(
+            self.get_parameter("peer_guard_pose_timeout_sec").value
+        )
+        self.peer_guard_brake_time_sec = float(
+            self.get_parameter("peer_guard_brake_time_sec").value
+        )
+        self.peer_guard_brake_margin = float(
+            self.get_parameter("peer_guard_brake_margin").value
+        )
+        self.robot_footprint = (
+            float(self.get_parameter("robot_footprint_x_min").value),
+            float(self.get_parameter("robot_footprint_x_max").value),
+            float(self.get_parameter("robot_footprint_y_min").value),
+            float(self.get_parameter("robot_footprint_y_max").value),
         )
         self.axis_tolerance = float(self.get_parameter("axis_tolerance").value)
         self.amcl_ready_min_messages = int(
@@ -1197,6 +1248,15 @@ class CapstoneTaskPlanner(Node):
         self._lift_stall_tripped: dict[str, bool] = {}
         # Nav2 재시도 예산 소진으로 회차를 접었는지.
         self._nav_stuck_tripped: dict[str, bool] = {}
+        # ★ 2026-08-13 근접 가드용 상대 로봇 pose.
+        # 이 인스턴스는 robot_namespace 필터 때문에 자기 로봇만 구독한다(_active_namespaces).
+        # 상대 위치를 알 방법이 없어 수동 도킹 구간에서 서로 밀고 들어가 굳었다.
+        # 기존 _latest_amcl_pose_by_namespace 에 섞으면 출발 게이트·발산 가드·메시지
+        # 카운트가 전부 상대 로봇까지 세어버리므로 **별도 딕셔너리**로 분리해 둔다.
+        self._peer_pose_by_namespace: dict[str, tuple[float, float, float]] = {}
+        self._peer_pose_time_by_namespace: dict[str, object] = {}
+        self._peer_guard_active: dict[str, bool] = {}
+        self._peer_guard_last_log_time: dict[str, object] = {}
         self._latest_amcl_pose_by_namespace: dict[str, tuple[float, float, float]] = {}
         self._amcl_subscriptions = []
         self._docking_state = None
@@ -1222,6 +1282,19 @@ class CapstoneTaskPlanner(Node):
                 10,
             )
             self._amcl_subscriptions.append(subscription)
+        # ★ 2026-08-13: 상대 로봇 pose 를 **읽기 전용**으로 추가 구독한다.
+        # 근접 가드가 유일한 용도이고, 제어·게이트·발산 판정에는 절대 쓰지 않는다.
+        for namespace in NAV2_NAMESPACE_BY_ROBOT.values():
+            if namespace in self._active_namespaces:
+                continue
+            self._amcl_subscriptions.append(
+                self.create_subscription(
+                    PoseWithCovarianceStamped,
+                    f"/{namespace}/amcl_pose",
+                    lambda msg, ns=namespace: self._handle_peer_pose(msg, ns),
+                    10,
+                )
+            )
             # Nav2 cmd_vel 중재(planner-as-mux): collision_monitor 를 cmd_vel_nav_out 로
             # remap 해두고, planner 가 그걸 구독해 "수동 도킹 중이 아닐 때만" /{ns}/cmd_vel
             # 로 forward 한다. 수동 도킹 중엔 planner 의 _publish_cmd_vel 만 cmd_vel 을
@@ -1946,6 +2019,11 @@ class CapstoneTaskPlanner(Node):
             # 여기서 막히지 않는다.
             if not self._planning_started:
                 return
+            # ★ 2026-08-14: 낡은 trial_seq 로 만들어진 marks 를 매 틱 자가 복구한다.
+            # 이 타이머(0.2 s)는 idle 인스턴스까지 포함해 항상 돌므로, 어느 쪽이 옛 seq
+            # 로 파일을 만들었든 곧바로 이번 회차 구조로 되돌아온다. 복구 직후에는 이번
+            # 틱의 marks 가 비어 있으니(all_delivered False) 다음 틱부터 정상 판정된다.
+            self._sync_marks_trial_seq()
             marks = self._read_experiment_marks()
             if not marks.get("all_delivered"):
                 return
@@ -2296,6 +2374,56 @@ class CapstoneTaskPlanner(Node):
         except Exception as exc:  # noqa: BLE001
             self.get_logger().warning("Failed to update experiment marks: %s" % exc)
             return {}
+
+    def _sync_marks_trial_seq(self) -> bool:
+        """marks 의 trial_seq 가 낡았으면 이번 회차 구조로 재초기화한다. 고쳤으면 True.
+
+        ★ 2026-08-14: 두 플래너 인스턴스는 별개 프로세스라 /experiment/trial_seq 를
+        각자 구독하고 **수신 시점이 다르다**. marks 파일은 O_CREAT|O_EXCL 로 먼저 만든
+        쪽이 자기 _current_trial_seq 를 박아 넣는데, 주문이 배정되지 않은 idle
+        인스턴스는 할 일이 없어 리셋 직후 곧바로 여기 도달한다. 그때 새 seq 를 아직
+        못 받았으면 **옛 seq 로 파일이 생성**되고, 이후 새 seq 를 받은 인스턴스는
+        trial_seq 를 비교하는 모든 게이트(_experiment_finish_step / PackingStation
+        선점 / 복귀 슬롯 선점 / home_done)에서 영구히 거부당한다.
+
+        실측(E_02 단일주문 10회): AMR1 이 배달·귀가를 모두 마쳤는데도 회차가 끝나지
+        않아 2500 초 타임아웃까지 갔다. 로그에 'Could not claim a PackingStation from
+        experiment marks' 와 'Could not claim a return slot' 이 남고 회차가 죽는다.
+        10 회 중 3 회가 이 경로였다 — 로봇은 멀쩡했고 집계만 실패했다.
+
+        seq 는 단조 증가하므로 **큰 쪽이 최신**이다. 낡은 marks 를 본 인스턴스가
+        현재 회차 구조로 되돌리면 양쪽이 같은 seq 에서 만난다. 락 안에서 처리하므로
+        두 인스턴스가 동시에 들어와도 한 번만 재초기화된다.
+        """
+        if self._current_trial_seq is None or not self._order_list:
+            return False
+        fixed = {"done": False}
+
+        def mutate(marks):
+            seq = marks.get("trial_seq")
+            if seq is not None and seq >= self._current_trial_seq:
+                return
+            marks.clear()
+            marks.update(
+                {
+                    "trial_seq": self._current_trial_seq,
+                    "first_move_start_sec": None,
+                    "last_delivery_sec": None,
+                    "delivered_count": 0,
+                    "order_total": len(self._order_list),
+                    "all_delivered": False,
+                }
+            )
+            fixed["done"] = True
+
+        self._update_experiment_marks(mutate)
+        if fixed["done"]:
+            self.get_logger().warning(
+                "experiment_marks had a stale trial_seq (the other planner instance "
+                "created it before receiving trial %d). Re-initialized for this trial."
+                % self._current_trial_seq
+            )
+        return fixed["done"]
 
     def _home_slot_priority(self):
         """복귀 주차 슬롯을 '안쪽 먼저' 순서로 반환한다. [(x, y, z), ...]
@@ -8256,6 +8384,104 @@ class CapstoneTaskPlanner(Node):
             return
         self._get_cmd_vel_publisher(namespace).publish(msg)
 
+    def _handle_peer_pose(self, msg, namespace: str) -> None:
+        """상대 로봇 pose 수신 (근접 가드 전용, 제어 판단에는 쓰지 않는다)."""
+        q = msg.pose.pose.orientation
+        yaw = math.atan2(
+            2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        )
+        self._peer_pose_by_namespace[namespace] = (
+            msg.pose.pose.position.x,
+            msg.pose.pose.position.y,
+            yaw,
+        )
+        self._peer_pose_time_by_namespace[namespace] = self.get_clock().now()
+
+    def _peer_pose_for_guard(self, namespace: str):
+        """상대 로봇의 최신 pose. 없으면 None.
+
+        pose 가 오래됐어도(AMCL 이 정지로 침묵) 마지막 위치를 그대로 쓴다 — 멈춘 로봇은
+        그 자리에 있으므로 오래된 값이 오히려 정확하다. 가드를 끄는 쪽이 훨씬 위험하다.
+        """
+        for other, pose in self._peer_pose_by_namespace.items():
+            if other == namespace:
+                continue
+            return pose
+        return None
+
+    def _apply_peer_proximity_guard(
+        self, namespace: str, linear_x: float, angular_z: float
+    ) -> tuple[float, float]:
+        """상대 footprint 에 가까워지는 명령이면 전진 성분을 막는다.
+
+        ★ 2026-08-13 v4_2 에서 이식. 멀어지는 명령은 항상 통과시킨다 — 양쪽을 무조건
+        세우면 서로 빠져나가지 못해 영구 정지한다. 회전도 완전히 막지 않고 상한만 건다
+        (제자리 회전으로 탈출해야 하는 국면이 있다).
+        """
+        if not self.peer_guard_enabled:
+            return linear_x, angular_z
+        own_pose = self._latest_amcl_pose_by_namespace.get(namespace)
+        peer_pose = self._peer_pose_for_guard(namespace)
+        if own_pose is None or peer_pose is None:
+            return linear_x, angular_z
+
+        clearance = rect_clearance(own_pose, peer_pose, self.robot_footprint)
+        was_active = self._peer_guard_active.get(namespace, False)
+        # 정지거리를 명령 속도에 연동한다. 상수만 쓰면 빠른 후진 구간에서 가드가 걸린
+        # 뒤에도 관성으로 밀려 관통하고, 그러면 양쪽 명령이 영구 차단된다.
+        brake_clearance = (
+            abs(linear_x) * self.peer_guard_brake_time_sec + self.peer_guard_brake_margin
+        )
+        stop_clearance = max(self.peer_guard_stop_clearance, brake_clearance)
+        resume_clearance = stop_clearance + max(
+            0.0, self.peer_guard_resume_clearance - self.peer_guard_stop_clearance
+        )
+        threshold = resume_clearance if was_active else stop_clearance
+        if clearance > threshold:
+            if was_active:
+                self._peer_guard_active[namespace] = False
+                self._log_robot_info(
+                    namespace,
+                    "Peer guard released: footprint clearance %.3f m > %.3f m."
+                    % (clearance, threshold),
+                )
+            return linear_x, angular_z
+
+        # 명령을 짧게 적분해 "가까워지는가"를 판정한다(유니사이클).
+        dt = self.peer_guard_predict_horizon_sec
+        predicted = (
+            own_pose[0] + linear_x * math.cos(own_pose[2]) * dt,
+            own_pose[1] + linear_x * math.sin(own_pose[2]) * dt,
+            self._normalize_angle(own_pose[2] + angular_z * dt),
+        )
+        predicted_clearance = rect_clearance(predicted, peer_pose, self.robot_footprint)
+        if predicted_clearance >= clearance:
+            return linear_x, angular_z  # 멀어지거나 유지 → 통과
+
+        guarded_angular = max(
+            -self.peer_guard_max_angular_speed,
+            min(self.peer_guard_max_angular_speed, angular_z),
+        )
+        self._peer_guard_active[namespace] = True
+        now = self.get_clock().now()
+        last_log = self._peer_guard_last_log_time.get(namespace)
+        if last_log is None or (now - last_log).nanoseconds / 1e9 >= 1.0:
+            self._peer_guard_last_log_time[namespace] = now
+            self._log_robot_info(
+                namespace,
+                "Peer guard: footprint clearance %.3f m <= %.3f m and the command closes it "
+                "(predicted %.3f m). Blocking linear %.3f -> 0.000, angular %.3f -> %.3f."
+                % (
+                    clearance,
+                    threshold,
+                    predicted_clearance,
+                    linear_x,
+                    angular_z,
+                    guarded_angular,
+                ),
+            )
+        return 0.0, guarded_angular
+
     def _publish_cmd_vel(self, namespace: str, linear_x: float, angular_z: float) -> None:
         # ★ 플래너가 내보내는 모든 명령이 지나는 유일한 지점이다. 회차가 끊긴 상태
         # (abort)에서는 무조건 0 으로 눌러야 한다 — 상위에서 _publish_stop 을 걸어도
@@ -8263,6 +8489,10 @@ class CapstoneTaskPlanner(Node):
         if self._motion_inhibited:
             linear_x = 0.0
             angular_z = 0.0
+        else:
+            linear_x, angular_z = self._apply_peer_proximity_guard(
+                namespace, linear_x, angular_z
+            )
         publisher = self._get_cmd_vel_publisher(namespace)
         msg = Twist()
         msg.linear.x = linear_x

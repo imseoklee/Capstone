@@ -1,0 +1,22 @@
+{
+  "repeat_count": 10,
+  "partial": true,
+  "clock": "sim_time",
+  "namespaces": {},
+  "failed_trials": [
+    4,
+    6,
+    7,
+    8
+  ],
+  "failure_reasons": {
+    "4": "timeout",
+    "6": "timeout",
+    "7": "timeout",
+    "8": "iw_hub_ros(stuck)"
+  },
+  "failure_counts": {
+    "timeout": 3,
+    "stuck": 1
+  }
+}

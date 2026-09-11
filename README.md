@@ -41,6 +41,24 @@ colcon build --symlink-install --packages-select amr_navigation
 source install/local_setup.bash
 ```
 
+## Dashboard (브라우저에서 한 번에)
+
+```bash
+python3 ~/Capstone-Dashboard/dashboard.py
+# -> http://127.0.0.1:8770
+```
+
+비협업(이 저장소)과 협업(v4_2)을 **한 화면에서** 기동하고 KPI 를 보는 웹 대시보드.
+주문을 체크박스로 고르면(체크한 순서가 곧 실행 순서) `PalletBin_Order` 를 대신 써 주고,
+실행 버튼 4개(비협업/협업 × GUI/headless)가 Isaac Sim → Nav2 → Planner 를 순서대로
+자동 기동한다 — **Play 를 누를 필요가 없다.** 회차 진행률·로그·KPI 리포트·협업 vs 비협업
+비교를 그 안에서 본다. 파이썬 표준 라이브러리만 쓰므로 별도 설치가 없고, ROS 를 source
+하지 않은 터미널에서 띄워도 된다.
+
+자세한 사용법과 주의사항: `~/Capstone-Dashboard/README.md`
+
+아래의 `run_*.sh` 수동 실행은 그대로 유효하다 — 대시보드는 그 스크립트들을 감싼 것뿐이다.
+
 ## Run Guide
 
 모든 터미널은 먼저 환경을 source 한다(`run_*.sh` 는 내부에서 자동 source):
@@ -164,6 +182,8 @@ ONE_AMR_ROBOTS=1 ./run_nav2.sh         # 단일 AMR 로 전환
 cd ~/Capstone-Capston_Workspace_One_AMR
 ./run_planner.sh                # 1회
 REPEAT_COUNT=3 ./run_planner.sh # 3회 무인 반복
+# 주문 4개 이상이면 회차 타임아웃(벽시계)도 올릴 것 — 기본 2500초는 주문 3개가 한계다
+TRIAL_TIMEOUT_SEC=10000 REPEAT_COUNT=10 ./run_planner.sh
 ```
 
 ### Terminal 4 (Log, 선택)

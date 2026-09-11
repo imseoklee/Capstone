@@ -21,4 +21,12 @@ if [[ -n "${REPEAT_COUNT:-}" ]]; then
   echo "[run_planner] repeat experiment: repeat_count=${REPEAT_COUNT}"
 fi
 
+# 회차 타임아웃(**벽시계**). 기본 2500 s 는 RTF 27% 에서 주문 3개까지가 한계라,
+# 주문이 4개 이상이면 정상 진행 중인 회차가 FAILED 로 기록된다. 주문 수에 맞춰 올린다:
+#   TRIAL_TIMEOUT_SEC=10000 REPEAT_COUNT=10 ./run_planner.sh
+if [[ -n "${TRIAL_TIMEOUT_SEC:-}" ]]; then
+  LAUNCH_ARGS+=("trial_timeout_sec:=${TRIAL_TIMEOUT_SEC}")
+  echo "[run_planner] trial timeout: ${TRIAL_TIMEOUT_SEC} s (wall clock)"
+fi
+
 exec ros2 launch amr_navigation amr_navigation.launch.py "${LAUNCH_ARGS[@]}"

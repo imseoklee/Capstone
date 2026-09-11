@@ -34,8 +34,8 @@ BRIDGE = os.environ.get(
 )
 HEADLESS = os.environ.get("CAPSTONE_HEADLESS", "1") not in ("0", "false", "False")
 
-# headless 에서 async rendering 은 **RTX 라이다를 죽인다**(실측 확정).
-#   async ON  → 뷰포트가 없어 렌더 스레드를 재촉할 주체가 없음 → 렌더 패스 굶음
+# async rendering 은 **RTX 라이다를 죽인다**(실측 확정). headless 만의 문제가 아니다.
+#   async ON  → 렌더 스레드가 sim 스레드에서 분리되어 렌더 패스가 굶음
 #             → RTX 라이다(=렌더 그 자체)가 멈춤 → AMCL 이 map->odom 미발행
 #             → global_costmap 활성화 실패 → **Nav2 기동 전체 중단**
 #   lowLatency 만 꺼도 동일하게 죽는다(asyncRendering 자체가 원인).
@@ -46,25 +46,31 @@ HEADLESS = os.environ.get("CAPSTONE_HEADLESS", "1") not in ("0", "false", "False
 # 들지 않은 채 "성공" 로그를 남긴다** — 로그만 보면 정상이라 회차 전체가 무효인 걸 모른다.
 #
 # setdefault 는 셸에 CAPSTONE_ASYNC_RENDERING=1 이 남아 있으면 그대로 통과시켜, 이
-# 실수가 세 번 반복됐다. 그래서 headless 에서는 **강제로 0 으로 덮어쓴다**.
+# 실수가 세 번 반복됐다. 그래서 **강제로 0 으로 덮어쓴다**.
 # 굳이 실험하려면 CAPSTONE_FORCE_ASYNC=1 을 명시할 것(그러면 라이다가 죽는다).
-if HEADLESS:
-    if os.environ.get("CAPSTONE_FORCE_ASYNC", "0") not in ("0", "false", "False"):
-        print(
-            "[headless] !! CAPSTONE_FORCE_ASYNC 지정됨 — async rendering 을 켠 채로 진행한다.\n"
-            "[headless] !! RTX 라이다가 멈추고 Nav2 가 기동에 실패한다. 실험 목적이 아니면 해제할 것.",
-            flush=True,
-        )
-    else:
-        # 셸에 남은 값을 무시하고 강제로 끈다.
-        for _k in ("CAPSTONE_ASYNC_RENDERING", "CAPSTONE_ASYNC_RENDERING_LOWLATENCY"):
-            if os.environ.get(_k) not in (None, "0"):
-                print(
-                    "[headless] %s=%s 를 무시하고 0 으로 강제한다 (라이다 보호)."
-                    % (_k, os.environ.get(_k)),
-                    flush=True,
-                )
-            os.environ[_k] = "0"
+#
+# ★ 2026-09-07: 예전엔 이 보호가 `if HEADLESS:` 로 묶여 있어 **GUI 모드
+#   (CAPSTONE_HEADLESS=0)에서는 적용되지 않았다.** 뷰포트가 있으면 렌더 스레드가 돌 거라
+#   봤지만 실측은 반대였다 — GUI 로 띄우니 scan 토픽에 퍼블리셔만 있고 메시지가 하나도
+#   나오지 않았고, AMCL 이 map->odom 을 못 내 global_costmap 이
+#   "Invalid frame ID map ... frame does not exist" 로 무한 대기하며 Nav2 기동이 통째로
+#   멈췄다. 그래서 headless 여부와 무관하게 끈다.
+if os.environ.get("CAPSTONE_FORCE_ASYNC", "0") not in ("0", "false", "False"):
+    print(
+        "[headless] !! CAPSTONE_FORCE_ASYNC 지정됨 — async rendering 을 켠 채로 진행한다.\n"
+        "[headless] !! RTX 라이다가 멈추고 Nav2 가 기동에 실패한다. 실험 목적이 아니면 해제할 것.",
+        flush=True,
+    )
+else:
+    # 셸에 남은 값을 무시하고 강제로 끈다.
+    for _k in ("CAPSTONE_ASYNC_RENDERING", "CAPSTONE_ASYNC_RENDERING_LOWLATENCY"):
+        if os.environ.get(_k) not in (None, "0"):
+            print(
+                "[headless] %s=%s 를 무시하고 0 으로 강제한다 (라이다 보호)."
+                % (_k, os.environ.get(_k)),
+                flush=True,
+            )
+        os.environ[_k] = "0"
 
 for label, path in (("stage", STAGE), ("lift bridge", BRIDGE)):
     if not os.path.isfile(path):

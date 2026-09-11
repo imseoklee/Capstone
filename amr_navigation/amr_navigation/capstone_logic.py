@@ -199,6 +199,101 @@ def planar_distance(pose_a: Pose3D, pose_b: Pose3D) -> float:
     return math.hypot(pose_a.x - pose_b.x, pose_a.y - pose_b.y)
 
 
+# ─── footprint 기하 (근접 가드용) ────────────────────────────────────────────
+# ★ 2026-08-13: v4_2 에서 이식. AMR 은 후미가 긴 비대칭 형상(-1.25 ~ +0.40)이라
+# 중심간 거리로는 실제 간격을 알 수 없다. 실측(One_AMR 7주문): 중심간 1.88 m 일 때
+# 몸통 사이는 0.23 m 뿐이었고, 그 상태로 두 로봇이 교착에 빠졌다.
+
+
+def footprint_corners(
+    x: float, y: float, yaw: float, footprint: Tuple[float, float, float, float]
+) -> List[Tuple[float, float]]:
+    """(x_min, x_max, y_min, y_max) 직사각형을 pose 로 회전·평행이동한 4 꼭짓점(반시계)."""
+    x_min, x_max, y_min, y_max = footprint
+    cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
+    return [
+        (x + cos_yaw * lx - sin_yaw * ly, y + sin_yaw * lx + cos_yaw * ly)
+        for lx, ly in ((x_min, y_min), (x_max, y_min), (x_max, y_max), (x_min, y_max))
+    ]
+
+
+def _point_segment_distance(point, seg_a, seg_b) -> float:
+    dx, dy = seg_b[0] - seg_a[0], seg_b[1] - seg_a[1]
+    length_sq = dx * dx + dy * dy
+    if length_sq <= 1e-12:
+        return math.hypot(point[0] - seg_a[0], point[1] - seg_a[1])
+    t = ((point[0] - seg_a[0]) * dx + (point[1] - seg_a[1]) * dy) / length_sq
+    t = max(0.0, min(1.0, t))
+    return math.hypot(point[0] - (seg_a[0] + t * dx), point[1] - (seg_a[1] + t * dy))
+
+
+def _segment_distance(a1, a2, b1, b2) -> float:
+    def ccw(p, q, r) -> bool:
+        return (r[1] - p[1]) * (q[0] - p[0]) > (q[1] - p[1]) * (r[0] - p[0])
+
+    if ccw(a1, b1, b2) != ccw(a2, b1, b2) and ccw(a1, a2, b1) != ccw(a1, a2, b2):
+        return 0.0  # 교차
+    return min(
+        _point_segment_distance(a1, b1, b2),
+        _point_segment_distance(a2, b1, b2),
+        _point_segment_distance(b1, a1, a2),
+        _point_segment_distance(b2, a1, a2),
+    )
+
+
+def _penetration_depth(corners_a, corners_b) -> Optional[float]:
+    """SAT: 겹치면 관통 깊이(양수), 떨어져 있으면 None.
+
+    분리축 정리 — 두 볼록 다각형은 어느 변의 법선 축에서든 투영이 안 겹치면 분리돼 있다.
+    모든 축에서 겹치면 그중 **가장 얕은 겹침**이 빼내야 할 최소 거리(관통 깊이)다.
+    """
+    best = float("inf")
+    for polygon in (corners_a, corners_b):
+        count = len(polygon)
+        for i in range(count):
+            a, b = polygon[i], polygon[(i + 1) % count]
+            axis_x, axis_y = -(b[1] - a[1]), b[0] - a[0]
+            norm = math.hypot(axis_x, axis_y)
+            if norm <= 1e-12:
+                continue
+            axis_x, axis_y = axis_x / norm, axis_y / norm
+            proj_a = [p[0] * axis_x + p[1] * axis_y for p in corners_a]
+            proj_b = [p[0] * axis_x + p[1] * axis_y for p in corners_b]
+            overlap = min(max(proj_a), max(proj_b)) - max(min(proj_a), min(proj_b))
+            if overlap <= 0.0:
+                return None  # 분리축 발견
+            best = min(best, overlap)
+    return best
+
+
+def rect_clearance(
+    pose_a: Tuple[float, float, float],
+    pose_b: Tuple[float, float, float],
+    footprint: Tuple[float, float, float, float],
+) -> float:
+    """두 로봇 footprint 직사각형 사이의 **부호 있는** 간격.
+
+    떨어져 있으면 최단거리(양수), 겹치면 관통 깊이의 음수.
+    pose 는 (x, y, yaw), footprint 는 base_link 기준 (x_min, x_max, y_min, y_max).
+
+    겹침을 0.0 으로 뭉개면 안 된다 — 근접 가드가 "이 명령이 더 가까워지는가"를 비교할 때
+    이미 겹친 상태에서 현재도 0, 예측도 0 이 되어 **가장 위험한 순간에 모든 명령을
+    통과시켜 버린다**. 그래서 겹칠 때는 음수로 깊이를 돌려 비교가 계속 유효하게 한다.
+    """
+    corners_a = footprint_corners(pose_a[0], pose_a[1], pose_a[2], footprint)
+    corners_b = footprint_corners(pose_b[0], pose_b[1], pose_b[2], footprint)
+    penetration = _penetration_depth(corners_a, corners_b)
+    if penetration is not None:
+        return -penetration
+    return min(
+        _segment_distance(
+            corners_a[i], corners_a[(i + 1) % 4], corners_b[j], corners_b[(j + 1) % 4]
+        )
+        for i in range(4)
+        for j in range(4)
+    )
+
+
 def select_closest_robot(
     robots: Dict[str, RobotSpec], target_pose: Pose3D
 ) -> Tuple[RobotSpec, float]:
