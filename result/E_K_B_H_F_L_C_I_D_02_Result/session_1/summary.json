@@ -1,0 +1,17 @@
+{
+  "repeat_count": 5,
+  "trials_completed": 3,
+  "partial": false,
+  "clock": "sim_time",
+  "trials": [
+    987.7,
+    983.8,
+    1016.15
+  ],
+  "failed_trials": [
+    1,
+    3
+  ],
+  "mean_total_sec": 995.8833333333333,
+  "std_total_sec": 14.418872663592278
+}

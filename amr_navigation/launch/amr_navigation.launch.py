@@ -67,12 +67,21 @@ def generate_launch_description() -> LaunchDescription:
         description=("조건별 결과 폴더 라벨. 비우면 첫 회차의 주문 시퀀스에서 자동 판별"
                      "(B_02 / E_K_B_H_02 …) → result/<라벨>_Result/ 에 누적 저장."),
     )
+    # 회차 타임아웃(**벽시계**. experiment_runner 는 use_sim_time 을 켜지 않는다).
+    # 기본 2500 s 는 RTF 27% 에서 sim 675 s ≈ 주문 3개 분량이라, 주문이 4개 이상이면
+    # 정상 진행 중인 회차가 타임아웃으로 FAILED 처리된다. 주문 수에 맞춰 올려서 쓸 것.
+    declare_trial_timeout = DeclareLaunchArgument(
+        "trial_timeout_sec", default_value="2500.0",
+        description=("회차 타임아웃(초, 벽시계). 주문 수에 비례해 늘려야 한다 — "
+                     "주문 3개에 약 2500 s 가 기준선이다."),
+    )
 
     return LaunchDescription(
         [
             declare_repeat,
             declare_amcl_diag,
             declare_experiment_label,
+            declare_trial_timeout,
             # 이 노드는 /initialpose 를 header.stamp=0(=tf2 "최신 사용")으로 발행하므로
             # 벽시계로 돌아도 시간 불일치가 없다. use_sim_time 을 켜면 publish_delay_sec 등
             # 자체 타이밍만 RTF 만큼 늘어나므로 켜지 않는다.
@@ -142,6 +151,9 @@ def generate_launch_description() -> LaunchDescription:
                     ),
                     "experiment_label": ParameterValue(
                         LaunchConfiguration("experiment_label"), value_type=str
+                    ),
+                    "trial_timeout_sec": ParameterValue(
+                        LaunchConfiguration("trial_timeout_sec"), value_type=float
                     ),
                     "result_dir": os.path.join(capstone_root, "result"),
                     "lift_dir": lift_dir,

@@ -1,0 +1,12 @@
+{
+  "repeat_count": 1,
+  "trials_completed": 1,
+  "partial": false,
+  "clock": "sim_time",
+  "trials": [
+    104.0
+  ],
+  "failed_trials": [],
+  "mean_total_sec": 104.0,
+  "std_total_sec": 0.0
+}

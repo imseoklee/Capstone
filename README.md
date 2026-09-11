@@ -61,6 +61,24 @@ ros2 pkg prefix amr_navigation   # -> ~/IsaacSim-ros_workspaces/jazzy_ws/install
 echo "$CAPSTONE_ROOT"            # -> ~/Capstone-Capstone_version4_2
 ```
 
+## Dashboard (브라우저에서 한 번에)
+
+```bash
+python3 ~/Capstone-Dashboard/dashboard.py
+# -> http://127.0.0.1:8770
+```
+
+협업(이 저장소)과 비협업(One_AMR)을 **한 화면에서** 기동하고 KPI 를 보는 웹 대시보드.
+주문을 체크박스로 고르면(체크한 순서가 곧 실행 순서) `PalletBin_Order` 를 대신 써 주고,
+실행 버튼 4개(협업/비협업 × GUI/headless)가 Isaac Sim → Nav2 → Planner 를 순서대로
+자동 기동한다 — **Play 를 누를 필요가 없다.** 회차 진행률·로그·KPI 리포트·협업 vs 비협업
+비교를 그 안에서 본다. 파이썬 표준 라이브러리만 쓰므로 별도 설치가 없고, ROS 를 source
+하지 않은 터미널에서 띄워도 된다.
+
+자세한 사용법과 주의사항: `~/Capstone-Dashboard/README.md`
+
+아래의 `run_*.sh` 수동 실행은 그대로 유효하다 — 대시보드는 그 스크립트들을 감싼 것뿐이다.
+
 ## Quick Start (한 방)
 
 ```bash
@@ -159,6 +177,14 @@ cd ~/Capstone-Capstone_version4_2
 REPEAT_COUNT=3 ./run_planner.sh
 # 또는 직접:  ros2 launch amr_navigation amr_navigation.launch.py repeat_count:=3
 ```
+**주문이 4개 이상이면 `TRIAL_TIMEOUT_SEC` 도 같이 올려야 한다:**
+```bash
+TRIAL_TIMEOUT_SEC=10000 REPEAT_COUNT=10 ./run_planner.sh
+```
+`trial_timeout_sec` 은 **벽시계**다(`experiment_runner` 만 `use_sim_time` 을 켜지 않는다).
+기본 2500 초는 RTF 27% 에서 sim 675 초 ≈ 주문 3개가 한계라, 주문이 더 많으면 정상 진행
+중인 회차가 타임아웃으로 FAILED 처리된다. 대시보드는 주문 수에서 자동 추정해 넘긴다.
+
 `repeat_count:=N` 회 무인 반복. 매 회차 두 AMR이 협업 미션을 완료
 (`result/latest_result.json` status=`completed` = 두 AMR 모두 idle)하면
 coordinator(`experiment_runner`)가 브리지에 `reset_cmd` 를 보내 로봇을 초기위치로
